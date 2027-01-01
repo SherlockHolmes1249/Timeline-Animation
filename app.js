@@ -104,6 +104,9 @@
     return n.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
   }
   function formatInt(n) { return Math.round(n).toLocaleString('en-US'); }
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
   function modeColor(m) {
     const arr = PALETTES[state.palette] || PALETTES.mode;
     return arr[m] || arr[0];
@@ -131,28 +134,34 @@
   L.control.zoom({ position: 'bottomleft' }).addTo(map);
 
   let currentTileLayer = null;
+  let basemapRequest = 0;
+  const OFM_STYLES = { dark: 'dark', voyager: 'liberty', light: 'positron' };
+  const OFM_ATTRIBUTION = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+
   function getCartoUrl(style, key) {
-    const mapStyle = style === 'voyager' ? 'voyager' : style === 'light' ? 'positron' : 'dark_all';
+    const mapStyle = style === 'voyager' ? 'voyager' : style === 'light' ? 'light_all' : 'dark_all';
     return `https://{s}.basemaps.cartocdn.com/rastertiles/${mapStyle}/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(key)}`;
+  }
+
+  function removeBasemapLayer() {
+    if (currentTileLayer) map.removeLayer(currentTileLayer);
+    currentTileLayer = null;
   }
 
   function applyBasemap(style, key) {
     state.basemap = style;
     state.cartoKey = (key || '').trim();
     state.tileErrors = 0;
+    const request = ++basemapRequest;
 
-    if (currentTileLayer) {
-      map.removeLayer(currentTileLayer);
-      currentTileLayer = null;
-    }
-
+    removeBasemapLayer();
+    state.usingOsmFallback = false;
+    document.body.classList.remove('osm-dark');
     document.body.classList.toggle('theme-light', style === 'light');
     $('map').style.background = style === 'light' ? '#eef2f6' : style === 'voyager' ? '#d4e2ea' : '#070b12';
 
     if (state.cartoKey) {
-      // Use crisp Carto Basemaps when a key is provided
-      state.usingOsmFallback = false;
-      document.body.classList.remove('osm-dark');
+      // Use Carto raster basemaps when a key is provided
       const layer = L.tileLayer(getCartoUrl(style, state.cartoKey), {
         subdomains: 'abcd',
         maxZoom: 19,
@@ -160,23 +169,58 @@
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
       });
       layer.on('tileload', () => {
-        $('tileStatus').innerHTML = `Connected to Carto (${style === 'dark' ? 'Dark Matter' : style === 'light' ? 'Positron' : 'Voyager'}).`;
+        $('tileStatus').textContent = `Connected to Carto (${style === 'dark' ? 'Dark Matter' : style === 'light' ? 'Positron' : 'Voyager'}).`;
       });
       layer.on('tileerror', () => {
         state.tileErrors++;
-        if (state.tileErrors === 6 && !state.usingOsmFallback) {
-          switchToOsmTiles(style, 'Carto key rejected or unreachable — using free OpenStreetMap tiles.');
+        if (state.tileErrors === 6 && request === basemapRequest) {
+          state.cartoKey = '';
+          removeBasemapLayer();
+          loadEnglishBasemap(style, request);
         }
       });
       currentTileLayer = layer.addTo(map);
     } else {
-      switchToOsmTiles(style, 'Using free OpenStreetMap tiles. Paste a free <a href="https://carto.com/basemaps/apikey/" target="_blank" rel="noopener">Carto key</a> for Carto basemaps.');
+      loadEnglishBasemap(style, request);
     }
     renderFrame();
   }
 
-  function switchToOsmTiles(style, statusHtml) {
-    if (currentTileLayer) map.removeLayer(currentTileLayer);
+  // Free vector map (no key) with every place label switched to English
+  async function loadEnglishBasemap(style, request) {
+    $('tileStatus').textContent = 'Loading English map\u2026';
+    try {
+      if (!window.maplibregl || !L.maplibreGL) throw new Error('MapLibre unavailable');
+      const res = await fetch(`https://tiles.openfreemap.org/styles/${OFM_STYLES[style]}`);
+      if (!res.ok) throw new Error(`Style request failed (${res.status})`);
+      const glStyle = await res.json();
+      if (request !== basemapRequest) return;
+
+      for (const layer of glStyle.layers) {
+        const field = layer.layout && layer.layout['text-field'];
+        // Leave road-number shields alone; only rewrite name labels
+        if (field && JSON.stringify(field).includes('name')) {
+          layer.layout['text-field'] = ['coalesce', ['get', 'name_en'], ['get', 'name:en'], ['get', 'name:latin'], ['get', 'name']];
+        }
+      }
+
+      currentTileLayer = L.maplibreGL({
+        style: glStyle,
+        attribution: OFM_ATTRIBUTION,
+        // Needed so video export can copy the map pixels
+        canvasContextAttributes: { preserveDrawingBuffer: true }
+      }).addTo(map);
+      $('tileStatus').textContent = 'Using free OpenFreeMap tiles with English labels.';
+    } catch (err) {
+      if (request !== basemapRequest) return;
+      console.warn('English basemap unavailable:', err);
+      removeBasemapLayer();
+      switchToOsmTiles(style, 'English map unavailable, so showing OpenStreetMap tiles (local-language labels).');
+    }
+    renderFrame();
+  }
+
+  function switchToOsmTiles(style, statusText) {
     state.usingOsmFallback = true;
     document.body.classList.toggle('osm-dark', style === 'dark');
     currentTileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -184,7 +228,7 @@
       crossOrigin: 'anonymous',
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     }).addTo(map);
-    $('tileStatus').innerHTML = statusHtml;
+    $('tileStatus').textContent = statusText;
   }
 
   // --- Load a Parsed Dataset into the App ---
@@ -589,7 +633,7 @@
       ? memSorted.map(m => `
           <button class="list-card" data-t0="${m.t0}" data-t1="${m.t1}" type="button">
             <div class="list-card-main">
-              <span class="list-card-title">${memoryHeadline(m)}</span>
+              <span class="list-card-title">${escapeHtml(memoryHeadline(m))}</span>
               <span class="list-card-sub">${formatDateShort(m.t0)} · ${m.kmFromOrigin} km from origin</span>
             </div>
             <span class="list-card-badge">${formatNum(m.totalKm, 0)} km</span>
@@ -617,7 +661,7 @@
       return `
         <button class="list-card" data-lat="${p.lat}" data-lng="${p.lng}" type="button">
           <div class="list-card-main">
-            <span class="list-card-title">${p.name}</span>
+            <span class="list-card-title">${escapeHtml(p.name)}</span>
             <span class="list-card-sub">${hrs > 0 ? formatInt(hrs) + ' hrs total' : p.mins + ' min total'}</span>
           </div>
           <span class="list-card-badge">${p.count} visits</span>
@@ -1108,7 +1152,7 @@
 
   // --- Video Export (MP4 via WebCodecs + mp4-muxer, native MediaRecorder MP4, or WebM fallback) ---
   let recorder = null, recMode = null, recExt = 'mp4', recordedChunks = [], recStartMs = 0, recInterval = null;
-  let mp4Muxer = null, mp4Target = null, mp4Encoder = null, mp4FrameCount = 0, mp4LastFrameMs = 0, mp4Stopping = false;
+  let mp4Muxer = null, mp4Target = null, mp4Encoder = null, mp4FrameCount = 0, mp4LastFrameMs = 0, mp4TimeUs = 0, mp4Stopping = false;
   const exportCanvas = document.createElement('canvas');
   const exportCtx = exportCanvas.getContext('2d');
 
@@ -1166,6 +1210,11 @@
       if (state.usingOsmFallback && state.basemap === 'dark') {
         exportCtx.filter = 'invert(100%) hue-rotate(180deg) brightness(86%) contrast(94%) saturate(70%)';
       }
+      const glCanvas = map.getContainer().querySelector('canvas.maplibregl-canvas');
+      if (glCanvas) {
+        const r = glCanvas.getBoundingClientRect();
+        exportCtx.drawImage(glCanvas, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
+      }
       for (const img of tiles) {
         const r = img.getBoundingClientRect();
         exportCtx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
@@ -1198,6 +1247,16 @@
     exportCtx.fillStyle = '#94a3b8';
     exportCtx.fillText(`${$('hudTrips').textContent} trips · ${$('hudPlaces').textContent} places · ${$('hudModeName').textContent}`, 38, 128);
 
+    const credit = state.usingOsmFallback ? '\u00a9 OpenStreetMap contributors'
+      : state.cartoKey ? '\u00a9 OpenStreetMap contributors \u00a9 CARTO'
+      : 'OpenFreeMap \u00a9 OpenMapTiles \u00b7 Data from OpenStreetMap';
+    exportCtx.font = '500 10px "Space Grotesk", sans-serif';
+    const creditW = exportCtx.measureText(credit).width;
+    exportCtx.fillStyle = 'rgba(7, 11, 18, 0.72)';
+    exportCtx.fillRect(w - creditW - 14, h - 23, creditW + 14, 18);
+    exportCtx.fillStyle = '#cbd5e1';
+    exportCtx.fillText(credit, w - creditW - 7, h - 10);
+
     exportCtx.fillStyle = 'rgba(148, 163, 184, 0.25)';
     exportCtx.fillRect(0, h - 5, w, 5);
     const barGrad = exportCtx.createLinearGradient(0, 0, w, 0);
@@ -1211,10 +1270,11 @@
   function pushVideoFrameIfMuxing(nowMs) {
     if (recMode !== 'muxer' || !mp4Encoder || mp4Stopping) return;
     if (nowMs - mp4LastFrameMs < 32) return;
+    // Stamp frames with elapsed time (capped like the animation step) so playback speed matches the replay
+    if (mp4LastFrameMs) mp4TimeUs += Math.round(Math.min(100, nowMs - mp4LastFrameMs) * 1000);
     mp4LastFrameMs = nowMs;
     try {
-      const timestampUs = Math.round(mp4FrameCount * (1e6 / 30));
-      const frame = new VideoFrame(exportCanvas, { timestamp: timestampUs, duration: Math.round(1e6 / 30) });
+      const frame = new VideoFrame(exportCanvas, { timestamp: mp4TimeUs, duration: Math.round(1e6 / 30) });
       mp4Encoder.encode(frame, { keyFrame: mp4FrameCount % 60 === 0 });
       frame.close();
       mp4FrameCount++;
@@ -1245,7 +1305,7 @@
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset'
     });
-    mp4FrameCount = 0; mp4LastFrameMs = 0; mp4Stopping = false;
+    mp4FrameCount = 0; mp4LastFrameMs = 0; mp4TimeUs = 0; mp4Stopping = false;
     mp4Encoder = new VideoEncoder({
       output: (chunk, meta) => mp4Muxer.addVideoChunk(chunk, meta),
       error: err => { console.error(err); showToast('MP4 encoder error.'); finishRecordingUI(); }
@@ -1428,7 +1488,7 @@
     if (hit) {
       const name = hit.type === 1 ? 'Home' : hit.type === 2 ? 'Work' : (hit.city || 'Visited Place');
       const hrs = Math.round(hit.mins / 60);
-      tip.innerHTML = `<strong>${name}</strong><span>${hit.count} visits · ${hrs > 0 ? formatInt(hrs) + ' hrs' : hit.mins + ' min'}</span>`;
+      tip.innerHTML = `<strong>${escapeHtml(name)}</strong><span>${hit.count} visits · ${hrs > 0 ? formatInt(hrs) + ' hrs' : hit.mins + ' min'}</span>`;
       tip.style.left = `${pt.x + 14}px`;
       tip.style.top = `${pt.y - 12}px`;
       tip.hidden = false;
@@ -1527,7 +1587,7 @@
       else localStorage.removeItem(STORAGE_KEY_CARTO);
     } catch { /* ignore */ }
     applyBasemap(state.basemap, k);
-    showToast(k ? 'Applied Carto API key.' : 'Switched back to free OpenStreetMap tiles.');
+    showToast(k ? 'Applied Carto API key.' : 'Switched back to the free English map.');
   });
 
   const drawer = $('insightsDrawer');

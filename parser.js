@@ -124,6 +124,13 @@
     return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3], 10));
   }
 
+  // Legacy Takeout stores either an ISO string or epoch milliseconds (as a string)
+  function legacyEpochSec(duration, edge) {
+    const iso = duration?.[`${edge}Timestamp`];
+    const ms = iso ? Date.parse(iso) : Number(duration?.[`${edge}TimestampMs`] || NaN);
+    return Math.round(ms / 1000);
+  }
+
   function mapMode(modeStr) {
     if (!modeStr) return 0;
     const upper = String(modeStr).toUpperCase();
@@ -379,8 +386,8 @@
     for (const obj of objs) {
       if (obj.activitySegment) {
         const a = obj.activitySegment;
-        const t0 = Math.round(Date.parse(a.duration?.startTimestamp || a.duration?.startTimestampMs) / 1000);
-        const t1 = Math.round(Date.parse(a.duration?.endTimestamp || a.duration?.endTimestampMs) / 1000);
+        const t0 = legacyEpochSec(a.duration, 'start');
+        const t1 = legacyEpochSec(a.duration, 'end');
         if (isNaN(t0) || isNaN(t1) || t1 <= t0) continue;
         if (a.duration?.startTimestamp) tzSamples.push(parseTzMinutes(a.duration.startTimestamp, null));
 
@@ -412,8 +419,8 @@
         if (!loc || !isFinite(loc.latitudeE7) || !isFinite(loc.longitudeE7)) continue;
         const lat = round5(loc.latitudeE7 / 1e7);
         const lng = round5(loc.longitudeE7 / 1e7);
-        const t0 = Math.round(Date.parse(v.duration?.startTimestamp || v.duration?.startTimestampMs) / 1000);
-        const t1 = Math.round(Date.parse(v.duration?.endTimestamp || v.duration?.endTimestampMs) / 1000);
+        const t0 = legacyEpochSec(v.duration, 'start');
+        const t1 = legacyEpochSec(v.duration, 'end');
         if (isNaN(t0) || isNaN(t1)) continue;
 
         const pid = loc.placeId || `${lat},${lng}`;
