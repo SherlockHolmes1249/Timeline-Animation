@@ -1,0 +1,12 @@
+# Personal data & local secrets — NEVER publish these!
+Timeline.json
+timeline-data.js
+config.local.js
+
+# Exported videos & temp files
+*.mp4
+*.webm
+*.log
+node_modules/
+.DS_Store
+Thumbs.db

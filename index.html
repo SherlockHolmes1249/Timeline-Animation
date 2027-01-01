@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Timeline Animation — Your Year in Motion</title>
+  <meta name="description" content="Turn your Google Maps Timeline.json into a glowing interactive year-in-review travel animation and export it as an MP4 video — 100% private in your browser." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="mode-welcome">
+  <div id="map" aria-label="Interactive travel timeline map"></div>
+  <canvas id="routeCanvas"></canvas>
+
+  <!-- Subtle vignette for cinematic depth -->
+  <div class="vignette" id="vignette"></div>
+
+  <!-- WELCOME & UPLOAD SCREEN -->
+  <main class="welcome-overlay" id="welcomeScreen" aria-label="Upload your Google Timeline file">
+    <section class="welcome-card">
+      <div class="welcome-glow"></div>
+
+      <div class="welcome-badge">
+        <span class="live-dot playing"></span>
+        <span>100% PRIVATE · RUNS IN YOUR BROWSER</span>
+      </div>
+
+      <h1 class="welcome-title">Your Year in Motion</h1>
+      <p class="welcome-subtitle">
+        Turn your Google Maps <code>Timeline.json</code> into a glowing animated travel map,
+        distance breakdown, and shareable <strong>MP4 recap video</strong> — without your location data ever leaving your device.
+      </p>
+
+      <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Drop Timeline.json here or click to browse">
+        <input type="file" id="fileInput" accept=".json,application/json" hidden />
+        <div class="drop-icon">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="drop-headline" id="dropHeadline">Drop your <code>Timeline.json</code> here</div>
+        <div class="drop-sub" id="dropSub">Supports Google Maps <code>semanticSegments</code> &amp; legacy Takeout <code>timelineObjects</code></div>
+        <button class="drop-browse-btn" id="browseBtn" type="button">Choose File</button>
+      </div>
+
+      <div class="upload-status" id="uploadStatus" hidden>
+        <div class="status-spinner"></div>
+        <span id="uploadStatusText">Parsing timeline data…</span>
+      </div>
+
+      <div class="upload-error" id="uploadError" hidden></div>
+
+      <div class="welcome-actions">
+        <button class="welcome-btn secondary" id="demoBtn" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+          <span>Try Interactive Demo</span>
+        </button>
+        <button class="welcome-btn local" id="loadLocalBtn" type="button" hidden>
+          <span>Open Saved Local Timeline</span>
+        </button>
+      </div>
+
+      <details class="export-guide">
+        <summary>How do I get my <code>Timeline.json</code> file?</summary>
+        <div class="guide-grid">
+          <div class="guide-col">
+            <strong>Android</strong>
+            <ol>
+              <li>Open <b>Google Maps</b> → tap your profile picture</li>
+              <li>Go to <b>Your Timeline</b> → tap <b>⋮</b></li>
+              <li>Tap <b>Location &amp; privacy settings</b></li>
+              <li>Choose <b>Export Timeline data</b> and save <code>Timeline.json</code></li>
+            </ol>
+          </div>
+          <div class="guide-col">
+            <strong>iPhone (iOS)</strong>
+            <ol>
+              <li>Open <b>Google Maps</b> → tap your profile picture</li>
+              <li>Go to <b>Your Timeline</b> → tap <b>⋯</b></li>
+              <li>Tap <b>Location &amp; privacy settings</b></li>
+              <li>Choose <b>Export Timeline data</b> to Files</li>
+            </ol>
+          </div>
+        </div>
+      </details>
+
+      <div class="trust-strip">
+        <span>Zero server uploads</span>
+        <span>•</span>
+        <span>Real H.264 MP4 export</span>
+        <span>•</span>
+        <span>Works worldwide</span>
+      </div>
+    </section>
+  </main>
+
+  <!-- APP VIEW HUD & CONTROLS (hidden while on welcome screen) -->
+  <aside class="hud-panel app-only" id="hudPanel">
+    <div class="hud-eyebrow">
+      <span class="live-dot" id="liveDot"></span>
+      <span id="hudScopeLabel">FULL YEAR REPLAY</span>
+    </div>
+
+    <div class="hud-date-row">
+      <div class="hud-date" id="hudDate">—</div>
+      <div class="hud-subdate" id="hudSubdate">—</div>
+    </div>
+
+    <div class="hud-distance-block">
+      <div class="hud-distance-value">
+        <span id="hudDistance">0.0</span>
+        <span class="hud-unit">km</span>
+      </div>
+      <div class="hud-progress-track">
+        <div class="hud-progress-fill" id="hudProgressFill"></div>
+      </div>
+      <div class="hud-distance-meta">
+        <span id="hudTotalGoal">of 0.0 km</span>
+        <span id="hudEarthPct">0.0% of Earth</span>
+      </div>
+    </div>
+
+    <div class="hud-mini-stats">
+      <div class="mini-stat">
+        <div class="mini-val" id="hudTrips">0</div>
+        <div class="mini-lbl">Trips</div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-val" id="hudPlaces">0</div>
+        <div class="mini-lbl">Places</div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-val" id="hudDays">0</div>
+        <div class="mini-lbl">Active Days</div>
+      </div>
+    </div>
+
+    <div class="hud-mode-strip" id="hudModeStrip">
+      <span class="mode-badge" id="hudModeBadge">
+        <span class="mode-dot" id="hudModeDot"></span>
+        <span id="hudModeName">Waiting to depart</span>
+      </span>
+      <span class="hud-current-city" id="hudCurrentCity"></span>
+    </div>
+
+    <div class="mode-legend" id="modeLegend"></div>
+  </aside>
+
+  <!-- Center-Top Floating Trip Callout -->
+  <div class="trip-callout app-only" id="tripCallout" aria-live="polite">
+    <span class="callout-dot" id="calloutDot"></span>
+    <span class="callout-text" id="calloutText"></span>
+    <span class="callout-dist" id="calloutDist"></span>
+  </div>
+
+  <!-- Recording Indicator -->
+  <div class="rec-indicator" id="recIndicator" hidden>
+    <span class="rec-dot"></span>
+    <span id="recTimer">REC MP4 00:00</span>
+    <button class="rec-stop-btn" id="recStopBtn" type="button">Stop &amp; Save</button>
+  </div>
+
+  <!-- Top-Right Action Bar -->
+  <nav class="top-actions app-only" aria-label="Timeline controls">
+    <button class="action-btn" id="uploadNewBtn" type="button" title="Upload another Timeline.json">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      <span>New File</span>
+    </button>
+
+    <div class="segmented-group" id="yearButtonsGroup" role="group" aria-label="Timeframe">
+      <select class="month-select" id="monthSelect" aria-label="Filter by month">
+        <option value="">Month…</option>
+      </select>
+    </div>
+
+    <button class="action-btn" id="settingsToggleBtn" type="button" title="Map &amp; visual settings">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Map</span>
+    </button>
+
+    <button class="action-btn" id="recordBtn" type="button" title="Record animation to MP4 video">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/></svg>
+      <span>Export MP4</span>
+    </button>
+
+    <button class="action-btn primary" id="statsToggleBtn" type="button" title="Toggle year summary &amp; insights">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+      <span>Insights</span>
+    </button>
+  </nav>
+
+  <!-- Settings Popover -->
+  <section class="popover" id="settingsPopover" hidden>
+    <div class="pop-header">
+      <span>Map &amp; Visuals</span>
+      <button class="icon-close" id="settingsCloseBtn" type="button" aria-label="Close settings">×</button>
+    </div>
+
+    <div class="pop-group">
+      <label class="pop-label">Map Style</label>
+      <div class="chip-row">
+        <button class="chip active" data-basemap="dark" type="button">Dark</button>
+        <button class="chip" data-basemap="voyager" type="button">Voyager</button>
+        <button class="chip" data-basemap="light" type="button">Light</button>
+      </div>
+    </div>
+
+    <div class="pop-group">
+      <label class="pop-label">Camera</label>
+      <div class="chip-row">
+        <button class="chip active" data-camera="overview" type="button">Overview</button>
+        <button class="chip" data-camera="follow" type="button">Auto-Follow</button>
+        <button class="chip" data-camera="close" type="button">Focus</button>
+      </div>
+    </div>
+
+    <div class="pop-group">
+      <label class="pop-label">Color Theme</label>
+      <div class="chip-row">
+        <button class="chip active" data-palette="mode" type="button">By Mode</button>
+        <button class="chip" data-palette="electric" type="button">Electric</button>
+        <button class="chip" data-palette="ember" type="button">Ember</button>
+      </div>
+    </div>
+
+    <div class="pop-group">
+      <label class="pop-label">Layers</label>
+      <div class="toggle-list">
+        <label class="toggle-item"><input type="checkbox" id="chkCumTrail" checked /> <span>Cumulative trails</span></label>
+        <label class="toggle-item"><input type="checkbox" id="chkGlow" checked /> <span>Neon glow effect</span></label>
+        <label class="toggle-item"><input type="checkbox" id="chkHeatmap" checked /> <span>Place density glow</span></label>
+        <label class="toggle-item"><input type="checkbox" id="chkPins" checked /> <span>City &amp; frequent pins</span></label>
+        <label class="toggle-item"><input type="checkbox" id="chkCallouts" checked /> <span>Road-trip callouts</span></label>
+      </div>
+    </div>
+
+    <div class="pop-group">
+      <label class="pop-label" for="cartoKeyInput">Optional Carto API Key</label>
+      <div class="key-row">
+        <input id="cartoKeyInput" type="text" placeholder="Paste free key (optional)…" spellcheck="false" />
+        <button class="chip" id="applyKeyBtn" type="button">Apply</button>
+      </div>
+      <div class="pop-note" id="tileStatus">Using free OpenStreetMap tiles (dark-styled). Paste a free <a href="https://carto.com/basemaps/apikey/" target="_blank" rel="noopener">Carto key</a> for crisp Carto basemaps.</div>
+    </div>
+  </section>
+
+  <!-- Right Insights Drawer -->
+  <aside class="insights-drawer app-only" id="insightsDrawer" aria-label="Travel insights and highlights">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-eyebrow" id="drawerEyebrow">SUMMARY</div>
+        <h2 class="drawer-title">Year in Motion</h2>
+      </div>
+      <button class="icon-close" id="drawerCloseBtn" type="button" aria-label="Close insights">×</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="kpi-grid" id="kpiGrid"></div>
+
+      <div class="section-block">
+        <div class="section-title-row">
+          <h3 class="section-title">Monthly Distance</h3>
+          <span class="section-hint">Click to filter</span>
+        </div>
+        <div class="monthly-chart" id="monthlyChart"></div>
+      </div>
+
+      <div class="section-block">
+        <h3 class="section-title">Travel Modes</h3>
+        <div class="mode-bars" id="modeBars"></div>
+      </div>
+
+      <div class="section-block">
+        <h3 class="section-title">Perspective</h3>
+        <div class="facts-list" id="factsList"></div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-title-row">
+          <h3 class="section-title">Major Road Trips</h3>
+          <span class="section-hint">Click to jump</span>
+        </div>
+        <div class="memory-list" id="memoryList"></div>
+      </div>
+
+      <div class="section-block">
+        <h3 class="section-title">Top Visited Places</h3>
+        <div class="places-list" id="placesList"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Bottom Floating Playback Dock -->
+  <footer class="playback-dock app-only" id="playbackDock">
+    <div class="dock-controls">
+      <button class="dock-btn" id="restartBtn" type="button" title="Restart (R)" aria-label="Restart">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+      </button>
+      <button class="dock-btn play" id="playBtn" type="button" title="Play / Pause (Space)" aria-label="Play or pause">
+        <svg id="playIcon" viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+        <svg id="pauseIcon" viewBox="0 0 24 24" width="19" height="19" fill="currentColor" style="display:none"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+      </button>
+      <button class="dock-btn" id="fullPathBtn" type="button" title="Show full path (E)" aria-label="Show full path">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+      </button>
+    </div>
+
+    <div class="scrubber-wrap" id="scrubberWrap">
+      <canvas id="sparklineCanvas"></canvas>
+      <div class="scrubber-progress" id="scrubberProgress"></div>
+      <div class="scrubber-handle" id="scrubberHandle"></div>
+      <input type="range" id="scrubberInput" min="0" max="10000" value="0" aria-label="Timeline scrubber" />
+      <div class="scrubber-ticks" id="scrubberTicks"></div>
+      <div class="scrubber-tooltip" id="scrubberTooltip" hidden></div>
+    </div>
+
+    <div class="dock-options">
+      <button class="pill-toggle active" id="pacingBtn" type="button" title="Smart pacing lingers on road trips and skips idle nights">Smart Pace</button>
+      <select class="speed-select" id="durationSelect" aria-label="Replay duration">
+        <option value="25">25s</option>
+        <option value="45">45s</option>
+        <option value="60" selected>60s</option>
+        <option value="90">90s</option>
+        <option value="120">2m</option>
+        <option value="180">3m</option>
+      </select>
+    </div>
+  </footer>
+
+  <!-- Hover tooltip for map pins -->
+  <div class="map-pin-tooltip" id="mapPinTooltip" hidden></div>
+
+  <!-- Export status toast -->
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.2/build/mp4-muxer.js"></script>
+  <!-- Optional local-only files (ignored by git): silently skipped on public hosts -->
+  <script src="config.local.js" onerror="window.APP_CONFIG=window.APP_CONFIG||{}"></script>
+  <script src="timeline-data.js" onerror="/* No local data bundled on public deployments */"></script>
+  <script src="parser.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
