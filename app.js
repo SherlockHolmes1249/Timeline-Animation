@@ -464,6 +464,19 @@
     renderFrame();
   }
 
+  // Space covered by the panels, so routes are framed in the part you can actually see
+  function viewPadding() {
+    const w = window.innerWidth, h = window.innerHeight;
+    if (w <= 700 || h <= 500) {
+      const hud = $('hudPanel').getBoundingClientRect();
+      const dock = $('playbackDock').getBoundingClientRect();
+      return h > w
+        ? { left: 24, top: hud.bottom + 16, right: 24, bottom: h - dock.top + 16 }
+        : { left: hud.right + 16, top: 60, right: 24, bottom: h - dock.top + 12 };
+    }
+    return { left: w > 900 ? 330 : 30, top: 75, right: state.drawerOpen && w > 900 ? 380 : 40, bottom: 110 };
+  }
+
   function fitActiveBounds(animate = false) {
     const trips = state.activeTrips;
     if (!trips.length) return;
@@ -477,12 +490,10 @@
         if (ln > maxLng) maxLng = ln;
       }
     }
+    const pad = viewPadding();
     const opts = state.onWelcome
       ? { paddingTopLeft: [40, 40], paddingBottomRight: [40, 40] }
-      : {
-          paddingTopLeft: [window.innerWidth > 900 ? 330 : 30, 75],
-          paddingBottomRight: [state.drawerOpen && window.innerWidth > 900 ? 380 : 40, 110]
-        };
+      : { paddingTopLeft: [pad.left, pad.top], paddingBottomRight: [pad.right, pad.bottom] };
     if (animate) map.flyToBounds([[minLat, minLng], [maxLat, maxLng]], { ...opts, duration: 0.7 });
     else map.fitBounds([[minLat, minLng], [maxLat, maxLng]], { ...opts, animate: false });
   }
@@ -1128,24 +1139,47 @@
     c.closePath();
   }
 
+  function moveCamera(nowMs, center, zoom) {
+    if (zoom !== map.getZoom()) state.lastZoomMs = nowMs;
+    state.camBusyUntil = nowMs + 900;
+    map.setView(center, zoom, { animate: true, duration: 0.7 });
+  }
+
+  // Auto-Follow frames the whole current trip once, instead of chasing the moving dot
+  function followTrip(nowMs, head) {
+    const tr = state.activeTrips[head.tripIdx];
+    let bounds = L.latLngBounds([head.lat, head.lng], [head.lat, head.lng]);
+    if (head.moving && tr) {
+      for (let i = 0; i < tr.p.length; i += 3) bounds.extend([tr.p[i + 1], tr.p[i + 2]]);
+    }
+
+    const pad = viewPadding();
+    const size = map.getSize();
+    const zoom = map.getZoom();
+    const fit = Math.min(10, map.getBoundsZoom(bounds, false, L.point(pad.left + pad.right, pad.top + pad.bottom)));
+    const nw = map.latLngToContainerPoint(bounds.getNorthWest());
+    const se = map.latLngToContainerPoint(bounds.getSouthEast());
+    const inside = nw.x >= pad.left && nw.y >= pad.top && se.x <= size.x - pad.right && se.y <= size.y - pad.bottom;
+    // Zoom back in only when it is worth it (2+ levels) and the view has been still for a while
+    const zoomIn = fit - zoom >= 2 && nowMs - state.lastZoomMs > 4000;
+    if (inside && !zoomIn) return;
+
+    const nextZoom = zoomIn ? fit : Math.min(zoom, fit);
+    const offset = L.point((pad.right - pad.left) / 2, (pad.bottom - pad.top) / 2);
+    const center = map.unproject(map.project(bounds.getCenter(), nextZoom).add(offset), nextZoom);
+    moveCamera(nowMs, center, nextZoom);
+  }
+
   function updateCamera(nowMs) {
     if (state.onWelcome || state.camera === 'overview' || !state.currentHead) return;
     if (nowMs < state.camBusyUntil) return; // let the current move finish
 
     const h = state.currentHead;
-    const close = state.camera === 'close';
-    const zoom = map.getZoom();
-    const dist = Parser.haversineKm(homePlace.lat, homePlace.lng, h.lat, h.lng);
-    const wanted = close ? Math.max(10, zoom) : dist > 500 ? 6 : dist > 120 ? 8 : dist > 40 ? 9 : 10;
-    const outside = !map.getBounds().pad(close ? -0.35 : -0.15).contains([h.lat, h.lng]);
-    // Zoom out as soon as needed, but zoom back in only after things have settled
-    const rezoom = wanted !== zoom && (outside || nowMs - state.lastZoomMs > 4000);
-    if (!outside && !rezoom) return;
+    if (state.camera === 'follow') { followTrip(nowMs, h); return; }
 
-    const nextZoom = rezoom ? wanted : zoom;
-    if (nextZoom !== zoom) state.lastZoomMs = nowMs;
-    state.camBusyUntil = nowMs + 900;
-    map.setView([h.lat, h.lng], nextZoom, { animate: true, duration: 0.7 });
+    const zoom = map.getZoom();
+    const outside = !map.getBounds().pad(-0.35).contains([h.lat, h.lng]);
+    if (outside || zoom < 10) moveCamera(nowMs, [h.lat, h.lng], Math.max(10, zoom));
   }
 
   // --- Animation Loop ---
