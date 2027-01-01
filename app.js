@@ -64,7 +64,8 @@
     lastCalloutTripIdx: -1,
     calloutHideTimer: null,
     lastFrameMs: 0,
-    lastCamUpdateMs: 0,
+    camBusyUntil: 0,
+    lastZoomMs: 0,
     currentHead: null,
     tileErrors: 0,
     usingOsmFallback: false
@@ -857,6 +858,72 @@
 
   function project(lat, lng) { return map.latLngToContainerPoint([lat, lng]); }
 
+  // Finished trips only need projecting again when the map view changes
+  let trail = { key: '', trips: null, next: 0, paths: null };
+  function finishedTrails(trips, t, projectFn) {
+    const c = map.getCenter();
+    const key = `${map.getZoom()}|${c.lat}|${c.lng}|${canvasW}x${canvasH}`;
+    const rewound = trail.next > 0 && trips[trail.next - 1] && trips[trail.next - 1].t1 > t;
+    if (trail.key !== key || trail.trips !== trips || rewound) {
+      trail = { key, trips, next: 0, paths: MODE_META.map(() => new Path2D()) };
+    }
+    while (trail.next < trips.length && trips[trail.next].t1 <= t) {
+      const tr = trips[trail.next++];
+      if (tr.p.length >= 6) addTrip(trail.paths[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
+    }
+    return trail;
+  }
+
+  function addTrip(path, p, maxIdx, headPt, projectFn) {
+    let last = projectFn(p[1], p[2]);
+    path.moveTo(last.x, last.y);
+    for (let k = 1; k <= maxIdx; k++) {
+      const pt = projectFn(p[k * 3 + 1], p[k * 3 + 2]);
+      if (k < maxIdx && Math.abs(pt.x - last.x) + Math.abs(pt.y - last.y) < 2) continue;
+      path.lineTo(pt.x, pt.y);
+      last = pt;
+    }
+    if (headPt) path.lineTo(headPt.x, headPt.y);
+  }
+
+  function strokeTrails(c, paths, isLight) {
+    if (state.showGlow && !isLight) {
+      for (let m = 0; m < MODE_META.length; m++) {
+        c.strokeStyle = modeColor(m);
+        c.globalAlpha = m === 1 ? 0.14 : 0.2;
+        c.lineWidth = (m === 2 || m === 3 || m === 6) ? 6.5 : 5;
+        c.stroke(paths[m]);
+      }
+    }
+    for (let m = 0; m < MODE_META.length; m++) {
+      c.strokeStyle = modeColor(m);
+      c.globalAlpha = isLight ? 0.58 : (m === 1 ? 0.44 : 0.58);
+      c.lineWidth = isLight ? 2.1 : 1.8;
+      c.stroke(paths[m]);
+    }
+  }
+
+  // Finished trails are painted once into their own image, then copied each frame
+  const layerCanvas = document.createElement('canvas');
+  const layerCtx = layerCanvas.getContext('2d');
+  let layer = { trail: null, count: -1, style: '', at: 0 };
+  function finishedLayer(done, width, height, nowMs, isLight) {
+    const style = `${state.palette}|${state.showGlow}|${isLight}`;
+    const moved = layer.trail !== done || layer.style !== style;
+    // New finished trips can wait a moment: the recent-trip highlight already shows them
+    if (moved || (layer.count !== done.next && (nowMs - layer.at > 700 || !state.playing))) {
+      layerCanvas.width = Math.max(1, Math.round(width * canvasDpr));
+      layerCanvas.height = Math.max(1, Math.round(height * canvasDpr));
+      layerCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
+      layerCtx.lineCap = 'round';
+      layerCtx.lineJoin = 'round';
+      layerCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
+      strokeTrails(layerCtx, done.paths, isLight);
+      layer = { trail: done, count: done.next, style, at: nowMs };
+    }
+    return layerCanvas;
+  }
+
   function renderFrame() {
     if (!DATA) { ctx.clearRect(0, 0, canvasW, canvasH); return; }
     drawScene(ctx, canvasW, canvasH, performance.now(), project);
@@ -894,56 +961,36 @@
       targetCtx.lineJoin = 'round';
       targetCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
 
-      const pathsByMode = MODE_META.map(() => new Path2D());
+      const done = finishedTrails(trips, t, projectFn);
+      const pathsByMode = MODE_META.map(() => new Path2D()); // in-progress trips only
       const activeTailSegments = [];
+      targetCtx.drawImage(finishedLayer(done, width, height, nowMs, isLight), 0, 0, width, height);
 
-      for (let i = 0; i < trips.length; i++) {
+      // Trips from the last 18 hours get a highlight
+      for (let i = done.next - 1; i >= 0 && t - trips[i].t0 < 72 * 3600; i--) {
         const tr = trips[i];
-        if (tr.t0 > t) break;
-        const p = tr.p;
-        const n = p.length / 3;
-        if (n < 2) continue;
-
-        const isActive = tr.t1 > t;
         const ageSec = Math.max(0, t - tr.t1);
-        const isRecent = !isActive && ageSec < 18 * 3600;
+        if (tr.p.length >= 6 && ageSec < 18 * 3600) {
+          activeTailSegments.unshift({ tr, maxIdx: tr.p.length / 3 - 1, headPt: null, isActive: false, fade: 1 - ageSec / (18 * 3600) });
+        }
+      }
 
-        const targetPath = pathsByMode[tr.m];
-        let maxIdx = n - 1, headPt = null;
+      // Trips still in progress are drawn fresh every frame
+      for (let i = done.next; i < trips.length && trips[i].t0 <= t; i++) {
+        const tr = trips[i];
+        if (tr.p.length < 6) continue;
+        const isActive = tr.t1 > t;
+        let maxIdx = tr.p.length / 3 - 1, headPt = null;
         if (isActive) {
           const interp = interpolateTrip(tr, t);
           maxIdx = interp.idx;
           headPt = projectFn(interp.lat, interp.lng);
         }
-
-        const firstPt = projectFn(p[1], p[2]);
-        targetPath.moveTo(firstPt.x, firstPt.y);
-        for (let k = 1; k <= maxIdx; k++) {
-          const pt = projectFn(p[k * 3 + 1], p[k * 3 + 2]);
-          targetPath.lineTo(pt.x, pt.y);
-        }
-        if (headPt) targetPath.lineTo(headPt.x, headPt.y);
-
-        if (isActive || isRecent) {
-          activeTailSegments.push({ tr, maxIdx, headPt, isActive, fade: isActive ? 1 : Math.max(0, 1 - ageSec / (18 * 3600)) });
-        }
+        addTrip(pathsByMode[tr.m], tr.p, maxIdx, headPt, projectFn);
+        activeTailSegments.push({ tr, maxIdx, headPt, isActive, fade: 1 });
       }
 
-      if (state.showGlow && !isLight) {
-        for (let m = 0; m < MODE_META.length; m++) {
-          targetCtx.strokeStyle = modeColor(m);
-          targetCtx.globalAlpha = m === 1 ? 0.14 : 0.2;
-          targetCtx.lineWidth = (m === 2 || m === 3 || m === 6) ? 6.5 : 5;
-          targetCtx.stroke(pathsByMode[m]);
-        }
-      }
-
-      for (let m = 0; m < MODE_META.length; m++) {
-        targetCtx.strokeStyle = modeColor(m);
-        targetCtx.globalAlpha = isLight ? 0.58 : (m === 1 ? 0.44 : 0.58);
-        targetCtx.lineWidth = isLight ? 2.1 : 1.8;
-        targetCtx.stroke(pathsByMode[m]);
-      }
+      strokeTrails(targetCtx, pathsByMode, isLight);
 
       for (const seg of activeTailSegments) {
         const p = seg.tr.p;
@@ -1083,22 +1130,22 @@
 
   function updateCamera(nowMs) {
     if (state.onWelcome || state.camera === 'overview' || !state.currentHead) return;
-    if (nowMs - state.lastCamUpdateMs < 90) return;
-    state.lastCamUpdateMs = nowMs;
+    if (nowMs < state.camBusyUntil) return; // let the current move finish
 
     const h = state.currentHead;
-    if (state.camera === 'close') {
-      map.panTo([h.lat, h.lng], { animate: true, duration: 0.25, noMoveStart: true });
-      if (map.getZoom() < 10) map.setZoom(10, { animate: true });
-    } else if (state.camera === 'follow') {
-      const distFromHome = Parser.haversineKm(homePlace.lat, homePlace.lng, h.lat, h.lng);
-      const targetZoom = distFromHome > 500 ? 6 : distFromHome > 120 ? 8 : distFromHome > 40 ? 9 : 10;
-      const bounds = map.getBounds().pad(-0.22);
-      if (!bounds.contains([h.lat, h.lng]) || Math.abs(map.getZoom() - targetZoom) >= 1) {
-        map.panTo([h.lat, h.lng], { animate: true, duration: 0.55 });
-        if (Math.abs(map.getZoom() - targetZoom) >= 1) map.setZoom(targetZoom, { animate: true });
-      }
-    }
+    const close = state.camera === 'close';
+    const zoom = map.getZoom();
+    const dist = Parser.haversineKm(homePlace.lat, homePlace.lng, h.lat, h.lng);
+    const wanted = close ? Math.max(10, zoom) : dist > 500 ? 6 : dist > 120 ? 8 : dist > 40 ? 9 : 10;
+    const outside = !map.getBounds().pad(close ? -0.35 : -0.15).contains([h.lat, h.lng]);
+    // Zoom out as soon as needed, but zoom back in only after things have settled
+    const rezoom = wanted !== zoom && (outside || nowMs - state.lastZoomMs > 4000);
+    if (!outside && !rezoom) return;
+
+    const nextZoom = rezoom ? wanted : zoom;
+    if (nextZoom !== zoom) state.lastZoomMs = nowMs;
+    state.camBusyUntil = nowMs + 900;
+    map.setView([h.lat, h.lng], nextZoom, { animate: true, duration: 0.7 });
   }
 
   // --- Animation Loop ---
@@ -1471,7 +1518,14 @@
   });
 
   // --- Map & Control Events ---
-  map.on('move zoom moveend zoomend resize', () => { resizeCanvas(); renderFrame(); });
+  let redrawQueued = false;
+  function queueRedraw() {
+    if (redrawQueued) return;
+    redrawQueued = true;
+    requestAnimationFrame(() => { redrawQueued = false; renderFrame(); });
+  }
+  map.on('move zoom moveend zoomend', queueRedraw);
+  map.on('resize', () => { resizeCanvas(); queueRedraw(); });
   window.addEventListener('resize', () => { resizeCanvas(); drawSparkline(); renderFrame(); });
 
   map.on('mousemove', e => {
