@@ -36,7 +36,6 @@
     availableYears: [],
     basemap: 'dark',
     cartoKey: initialCartoKey,
-    camera: 'overview',
     palette: 'mode',
     smartPace: true,
     durationSec: 60,
@@ -69,7 +68,6 @@
     exporting: false,
     exportStop: false,
     exportClock: 0,
-    lastZoomMs: 0,
     currentHead: null,
     tileErrors: 0,
     usingOsmFallback: false
@@ -131,7 +129,7 @@
     zoomControl: false,
     preferCanvas: true,
     worldCopyJump: false,
-    // Fractional zoom lets the camera glide; no CSS zoom animation, so map and routes never drift apart
+    // Fractional zoom fits the route exactly; no CSS zoom animation, so map and routes never drift apart
     zoomSnap: 0,
     zoomAnimation: false,
     minZoom: 2,
@@ -174,8 +172,63 @@
       updatePlayUI(true);
     });
   }
-  const OFM_STYLES = { dark: 'dark', voyager: 'liberty', light: 'positron' };
+  const OFM_STYLES = { dark: 'liberty', voyager: 'liberty', light: 'positron' };
   const OFM_ATTRIBUTION = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+
+  // The dark map is the colourful style with every colour inverted and hue-turned,
+  // which keeps water blue and parks green (the same recipe as the original dark OSM map)
+  const colorProbe = document.createElement('canvas').getContext('2d');
+
+  function darkColor(value) {
+    colorProbe.fillStyle = '#000000';
+    colorProbe.fillStyle = value;
+    const css = colorProbe.fillStyle; // "#rrggbb" or "rgba(r, g, b, a)"
+    const parts = css[0] === '#'
+      ? [1, 3, 5].map(i => parseInt(css.slice(i, i + 2), 16)).concat(1)
+      : css.match(/[\d.]+/g).map(Number);
+    const clamp = v => Math.min(1, Math.max(0, v));
+    let [r, g, b] = parts.slice(0, 3).map(v => 1 - v / 255);
+    [r, g, b] = [
+      -0.574 * r + 1.430 * g + 0.144 * b,
+      0.426 * r + 0.430 * g + 0.144 * b,
+      0.426 * r + 1.430 * g - 0.856 * b
+    ].map(v => clamp((clamp(v) * 0.86 - 0.5) * 0.94 + 0.5));
+    [r, g, b] = [
+      0.7639 * r + 0.2145 * g + 0.0216 * b,
+      0.0639 * r + 0.9145 * g + 0.0216 * b,
+      0.0639 * r + 0.2145 * g + 0.7216 * b
+    ].map(v => Math.round(clamp(v) * 255));
+    return `rgba(${r}, ${g}, ${b}, ${parts[3]})`;
+  }
+
+  // Colours can sit inside zoom expressions, so walk the whole value
+  function darkValue(value) {
+    if (typeof value === 'string') return /^(#|rgb|hsl|white$|black$)/i.test(value) ? darkColor(value) : value;
+    if (Array.isArray(value)) return value.map(darkValue);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, darkValue(v)]));
+    }
+    return value;
+  }
+
+  function darkenStyle(glStyle) {
+    // Relief imagery and light fill textures cannot be recoloured, so leave them out
+    glStyle.layers = glStyle.layers.filter(l => l.type !== 'raster' && !(l.paint && l.paint['fill-pattern']));
+    for (const layer of glStyle.layers) {
+      // Road-number shields are light images; their dark text has to stay dark
+      if (layer.type === 'symbol' && JSON.stringify(layer.layout?.['icon-image'] || '').includes('shield')) {
+        layer.paint = { ...layer.paint, 'icon-opacity': 0.6 };
+        continue;
+      }
+      const paint = layer.paint || (layer.paint = {});
+      for (const key of Object.keys(paint)) {
+        if (key.endsWith('-color')) paint[key] = darkValue(paint[key]);
+      }
+      if (layer.type === 'symbol' && !paint['text-color']) paint['text-color'] = darkColor('#000000');
+      // Forests and grass are faint by default and would vanish on a dark background
+      if (layer.id === 'landcover_wood' || layer.id === 'landcover_grass') paint['fill-opacity'] = 0.8;
+    }
+  }
 
   function getCartoUrl(style, key) {
     const mapStyle = style === 'voyager' ? 'voyager' : style === 'light' ? 'light_all' : 'dark_all';
@@ -198,7 +251,7 @@
     state.usingOsmFallback = false;
     document.body.classList.remove('osm-dark');
     document.body.classList.toggle('theme-light', style === 'light');
-    $('map').style.background = style === 'light' ? '#eef2f6' : style === 'voyager' ? '#d4e2ea' : '#070b12';
+    $('map').style.background = style === 'light' ? '#eef2f6' : style === 'voyager' ? '#d4e2ea' : darkColor('#f8f4f0'); // the map's own land colour
 
     if (state.cartoKey) {
       // Use Carto raster basemaps when a key is provided
@@ -243,6 +296,8 @@
           layer.layout['text-field'] = ['coalesce', ['get', 'name_en'], ['get', 'name:en'], ['get', 'name:latin'], ['get', 'name']];
         }
       }
+
+      if (style === 'dark') darkenStyle(glStyle);
 
       currentTileLayer = L.maplibreGL({
         style: glStyle,
@@ -420,7 +475,6 @@
   // --- Range Selection ---
   function buildRange(rangeKey, autoStart = false, labelPrefix = '') {
     if (!DATA) return;
-    stopCamera();
     state.rangeKey = rangeKey;
     state.ripples = [];
     state.seenPlaces.clear();
@@ -938,36 +992,26 @@
     const style = `${state.palette}|${state.showGlow}|${isLight}`;
     const stale = layer.trips !== trips || layer.style !== style || count < layer.count;
     const moved = layer.view !== view;
-    // Live playback may stretch the old image for a moment during a camera move; exports never do
-    const stretch = !stale && moved && state.cam && !state.exporting && nowMs - layer.at < 180;
-
-    if (!stretch) {
-      if (stale || moved) {
-        layer = { trips, paths: MODE_META.map(() => new Path2D()), count: 0, painted: -1, view, style, at: 0,
-          anchor: map.containerPointToLatLng([0, 0]), zoom: map.getZoom() };
-      }
-      // New finished trips can wait a moment: the recent-trip highlight already shows them
-      if (layer.painted < 0 || (layer.painted !== count && (state.exporting || !state.playing || nowMs - layer.at > 700))) {
-        while (layer.count < count) {
-          const tr = trips[layer.count++];
-          if (tr.p.length >= 6) addTrip(layer.paths[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
-        }
-        layerCanvas.width = Math.max(1, Math.round(width * canvasDpr));
-        layerCanvas.height = Math.max(1, Math.round(height * canvasDpr));
-        layerCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
-        layerCtx.lineCap = 'round';
-        layerCtx.lineJoin = 'round';
-        layerCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
-        strokeTrails(layerCtx, layer.paths, isLight);
-        layer.painted = count;
-        layer.at = nowMs;
-      }
-      targetCtx.drawImage(layerCanvas, 0, 0, width, height);
-    } else {
-      const origin = projectFn(layer.anchor.lat, layer.anchor.lng);
-      const scale = Math.pow(2, map.getZoom() - layer.zoom);
-      targetCtx.drawImage(layerCanvas, origin.x, origin.y, width * scale, height * scale);
+    if (stale || moved) {
+      layer = { trips, paths: MODE_META.map(() => new Path2D()), count: 0, painted: -1, view, style, at: 0 };
     }
+    // New finished trips can wait a moment: the recent-trip highlight already shows them
+    if (layer.painted < 0 || (layer.painted !== count && (state.exporting || !state.playing || nowMs - layer.at > 700))) {
+      while (layer.count < count) {
+        const tr = trips[layer.count++];
+        if (tr.p.length >= 6) addTrip(layer.paths[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
+      }
+      layerCanvas.width = Math.max(1, Math.round(width * canvasDpr));
+      layerCanvas.height = Math.max(1, Math.round(height * canvasDpr));
+      layerCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
+      layerCtx.lineCap = 'round';
+      layerCtx.lineJoin = 'round';
+      layerCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
+      strokeTrails(layerCtx, layer.paths, isLight);
+      layer.painted = count;
+      layer.at = nowMs;
+    }
+    targetCtx.drawImage(layerCanvas, 0, 0, width, height);
   }
 
   function addTrip(path, p, maxIdx, headPt, projectFn) {
@@ -1203,89 +1247,9 @@
     c.closePath();
   }
 
-  function moveCamera(nowMs, center, zoom) {
-    const fromZoom = map.getZoom();
-    const zoomChanged = Math.abs(zoom - fromZoom) > 0.001;
-    if (zoomChanged) state.lastZoomMs = nowMs;
-    state.cam = {
-      from: map.project(map.getCenter(), 0), to: map.project(center, 0),
-      fromZoom, toZoom: zoom, zoomChanged, elapsed: 0, duration: zoomChanged ? 1100 : 700
-    };
-    map._moveStart(zoomChanged, false);
-  }
-
-  // Move the map and repaint it in the same frame as the routes
-  function stepCamera(dtMs) {
-    const cam = state.cam;
-    if (!cam) return;
-    cam.elapsed += dtMs;
-    const k = Math.min(1, cam.elapsed / cam.duration);
-    const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
-    const zoom = cam.fromZoom + (cam.toZoom - cam.fromZoom) * e;
-    // While zooming, shift the centre in step with the scale so the target never swings off screen
-    const w = cam.zoomChanged
-      ? (1 - Math.pow(2, cam.fromZoom - zoom)) / (1 - Math.pow(2, cam.fromZoom - cam.toZoom))
-      : e;
-    const point = cam.from.add(cam.to.subtract(cam.from).multiplyBy(w));
-    map._move(map.unproject(point, 0), zoom, { pinch: true });
-    const gl = glMap();
-    if (gl && gl.redraw) gl.redraw();
-    if (k >= 1) stopCamera();
-  }
-
-  function stopCamera() {
-    const cam = state.cam;
-    if (!cam) return;
-    state.cam = null;
-    map._moveEnd(cam.zoomChanged);
-  }
-
-  // Auto-Follow frames the whole current trip once, instead of chasing the moving dot
-  function followTrip(nowMs, head) {
-    const tr = state.activeTrips[head.tripIdx];
-    let bounds = L.latLngBounds([head.lat, head.lng], [head.lat, head.lng]);
-    if (head.moving && tr) {
-      for (let i = 0; i < tr.p.length; i += 3) bounds.extend([tr.p[i + 1], tr.p[i + 2]]);
-    }
-
-    const pad = viewPadding();
-    const size = map.getSize();
-    const zoom = map.getZoom();
-    const fit = Math.min(10, Math.floor(map.getBoundsZoom(bounds, false, L.point(pad.left + pad.right, pad.top + pad.bottom))));
-    const nw = map.latLngToContainerPoint(bounds.getNorthWest());
-    const se = map.latLngToContainerPoint(bounds.getSouthEast());
-    const inside = nw.x >= pad.left && nw.y >= pad.top && se.x <= size.x - pad.right && se.y <= size.y - pad.bottom;
-    // Zoom back in only when it is worth it (2+ levels) and the view has been still for a while
-    const zoomIn = fit - zoom >= 1.5 && nowMs - state.lastZoomMs > 4000;
-    if (inside && !zoomIn) return;
-
-    const nextZoom = zoomIn ? fit : Math.min(zoom, fit);
-    const offset = L.point((pad.right - pad.left) / 2, (pad.bottom - pad.top) / 2);
-    const center = map.unproject(map.project(bounds.getCenter(), nextZoom).add(offset), nextZoom);
-    moveCamera(nowMs, center, nextZoom);
-  }
-
-  function updateCamera(nowMs) {
-    if (state.onWelcome || state.camera === 'overview' || !state.currentHead) return;
-    if (state.cam) return; // let the current move finish
-
-    const h = state.currentHead;
-    if (state.camera === 'follow') { followTrip(nowMs, h); return; }
-
-    const zoom = map.getZoom();
-    const outside = !map.getBounds().pad(-0.35).contains([h.lat, h.lng]);
-    if (outside || zoom < 10) moveCamera(nowMs, [h.lat, h.lng], Math.max(10, zoom));
-  }
-
   // --- Animation Loop ---
   function tick(nowMs) {
     if (state.exporting) { requestAnimationFrame(tick); return; } // the exporter draws its own frames
-    const frameMs = Math.min(100, nowMs - (state.lastTickMs || nowMs));
-    state.lastTickMs = nowMs;
-    if (state.cam) {
-      stepCamera(frameMs);
-      if (!state.playing) renderFrame();
-    }
     if (DATA && state.playing) {
       const dt = Math.min(0.1, (nowMs - state.lastFrameMs) / 1000);
       state.lastFrameMs = nowMs;
@@ -1310,7 +1274,6 @@
       } else {
         state.currentT = progressToTime(state.progress);
         if (!state.onWelcome) updateHUD(state.currentT);
-        updateCamera(nowMs);
         drawSparkline();
         renderFrame();
       }
@@ -1528,11 +1491,9 @@
     const total = Math.max(1, Math.round(state.durationSec * fps));
 
     updatePlayUI(false);
-    stopCamera();
     state.exporting = true;
     state.exportStop = false;
     state.exportClock = 0;
-    state.lastZoomMs = 0;
     state.progress = 0;
     state.currentT = state.minT;
     state.seenPlaces.clear();
@@ -1548,7 +1509,7 @@
     let frames = 0;
     try {
       await setExportLayout(layout);
-      // Every video starts from the whole range; Auto-Follow and Focus then move in from there
+      // The map stays still for the whole video, framing the selected range
       fitActiveBounds(false);
       await waitForMap();
       for (let i = 0; i <= total && !state.exportStop; i++) {
@@ -1556,8 +1517,6 @@
         state.progress = i / total;
         state.currentT = i === total ? state.maxT : progressToTime(state.progress);
         updateHUD(state.currentT);
-        updateCamera(state.exportClock);
-        stepCamera(frameMs);
 
         const gl = glMap();
         const loading = gl ? !gl.areTilesLoaded() : currentTileLayer?.isLoading?.();
@@ -1590,7 +1549,6 @@
     }
 
     if (encoder.state !== 'closed') encoder.close();
-    stopCamera();
     await setExportLayout(null);
     map.setView(view.center, view.zoom, { animate: false });
     state.exporting = false;
@@ -1747,9 +1705,7 @@
     redrawQueued = true;
     requestAnimationFrame(() => { redrawQueued = false; renderFrame(); });
   }
-  map.on('move zoom moveend zoomend', () => { if (!state.cam && !state.exporting) queueRedraw(); });
-  // A touch, drag or scroll by the user takes over from the automatic camera
-  ['pointerdown', 'wheel'].forEach(ev => map.getContainer().addEventListener(ev, stopCamera, { passive: true }));
+  map.on('move zoom moveend zoomend', () => { if (!state.exporting) queueRedraw(); });
   map.on('resize', () => { resizeCanvas(); queueRedraw(); });
   window.addEventListener('resize', () => { resizeCanvas(); drawSparkline(); renderFrame(); });
 
@@ -1833,15 +1789,6 @@
     btn.addEventListener('click', () => {
       document.querySelectorAll('[data-basemap]').forEach(b => b.classList.toggle('active', b === btn));
       applyBasemap(btn.dataset.basemap, $('cartoKeyInput').value);
-    });
-  });
-
-  document.querySelectorAll('[data-camera]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      stopCamera();
-      state.camera = btn.dataset.camera;
-      document.querySelectorAll('[data-camera]').forEach(b => b.classList.toggle('active', b === btn));
-      if (state.camera === 'overview') fitActiveBounds(true);
     });
   });
 
