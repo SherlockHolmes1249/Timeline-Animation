@@ -172,63 +172,8 @@
       updatePlayUI(true);
     });
   }
-  const OFM_STYLES = { dark: 'liberty', voyager: 'liberty', light: 'positron' };
+  const OFM_STYLES = { dark: 'dark', voyager: 'liberty', light: 'positron' };
   const OFM_ATTRIBUTION = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
-
-  // The dark map is the colourful style with every colour inverted and hue-turned,
-  // which keeps water blue and parks green (the same recipe as the original dark OSM map)
-  const colorProbe = document.createElement('canvas').getContext('2d');
-
-  function darkColor(value) {
-    colorProbe.fillStyle = '#000000';
-    colorProbe.fillStyle = value;
-    const css = colorProbe.fillStyle; // "#rrggbb" or "rgba(r, g, b, a)"
-    const parts = css[0] === '#'
-      ? [1, 3, 5].map(i => parseInt(css.slice(i, i + 2), 16)).concat(1)
-      : css.match(/[\d.]+/g).map(Number);
-    const clamp = v => Math.min(1, Math.max(0, v));
-    let [r, g, b] = parts.slice(0, 3).map(v => 1 - v / 255);
-    [r, g, b] = [
-      -0.574 * r + 1.430 * g + 0.144 * b,
-      0.426 * r + 0.430 * g + 0.144 * b,
-      0.426 * r + 1.430 * g - 0.856 * b
-    ].map(v => clamp((clamp(v) * 0.86 - 0.5) * 0.94 + 0.5));
-    [r, g, b] = [
-      0.7639 * r + 0.2145 * g + 0.0216 * b,
-      0.0639 * r + 0.9145 * g + 0.0216 * b,
-      0.0639 * r + 0.2145 * g + 0.7216 * b
-    ].map(v => Math.round(clamp(v) * 255));
-    return `rgba(${r}, ${g}, ${b}, ${parts[3]})`;
-  }
-
-  // Colours can sit inside zoom expressions, so walk the whole value
-  function darkValue(value) {
-    if (typeof value === 'string') return /^(#|rgb|hsl|white$|black$)/i.test(value) ? darkColor(value) : value;
-    if (Array.isArray(value)) return value.map(darkValue);
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, darkValue(v)]));
-    }
-    return value;
-  }
-
-  function darkenStyle(glStyle) {
-    // Relief imagery and light fill textures cannot be recoloured, so leave them out
-    glStyle.layers = glStyle.layers.filter(l => l.type !== 'raster' && !(l.paint && l.paint['fill-pattern']));
-    for (const layer of glStyle.layers) {
-      // Road-number shields are light images; their dark text has to stay dark
-      if (layer.type === 'symbol' && JSON.stringify(layer.layout?.['icon-image'] || '').includes('shield')) {
-        layer.paint = { ...layer.paint, 'icon-opacity': 0.6 };
-        continue;
-      }
-      const paint = layer.paint || (layer.paint = {});
-      for (const key of Object.keys(paint)) {
-        if (key.endsWith('-color')) paint[key] = darkValue(paint[key]);
-      }
-      if (layer.type === 'symbol' && !paint['text-color']) paint['text-color'] = darkColor('#000000');
-      // Forests and grass are faint by default and would vanish on a dark background
-      if (layer.id === 'landcover_wood' || layer.id === 'landcover_grass') paint['fill-opacity'] = 0.8;
-    }
-  }
 
   function getCartoUrl(style, key) {
     const mapStyle = style === 'voyager' ? 'voyager' : style === 'light' ? 'light_all' : 'dark_all';
@@ -251,7 +196,7 @@
     state.usingOsmFallback = false;
     document.body.classList.remove('osm-dark');
     document.body.classList.toggle('theme-light', style === 'light');
-    $('map').style.background = style === 'light' ? '#eef2f6' : style === 'voyager' ? '#d4e2ea' : darkColor('#f8f4f0'); // the map's own land colour
+    $('map').style.background = style === 'light' ? '#eef2f6' : style === 'voyager' ? '#d4e2ea' : '#070b12';
 
     if (state.cartoKey) {
       // Use Carto raster basemaps when a key is provided
@@ -296,8 +241,6 @@
           layer.layout['text-field'] = ['coalesce', ['get', 'name_en'], ['get', 'name:en'], ['get', 'name:latin'], ['get', 'name']];
         }
       }
-
-      if (style === 'dark') darkenStyle(glStyle);
 
       currentTileLayer = L.maplibreGL({
         style: glStyle,
@@ -995,7 +938,7 @@
     if (stale || moved) {
       layer = { trips, paths: MODE_META.map(() => new Path2D()), count: 0, painted: -1, view, style, at: 0 };
     }
-    // New finished trips can wait a moment: the recent-trip highlight already shows them
+    // Repainting is batched; trips not in the image yet are drawn fresh by the caller
     if (layer.painted < 0 || (layer.painted !== count && (state.exporting || !state.playing || nowMs - layer.at > 700))) {
       while (layer.count < count) {
         const tr = trips[layer.count++];
@@ -1012,6 +955,7 @@
       layer.at = nowMs;
     }
     targetCtx.drawImage(layerCanvas, 0, 0, width, height);
+    return layer.count;
   }
 
   function addTrip(path, p, maxIdx, headPt, projectFn) {
@@ -1083,7 +1027,12 @@
       const done = finishedCount(trips, t);
       const pathsByMode = MODE_META.map(() => new Path2D()); // in-progress trips only
       const activeTailSegments = [];
-      drawFinished(targetCtx, done, trips, width, height, nowMs, isLight, projectFn);
+      const painted = drawFinished(targetCtx, done, trips, width, height, nowMs, isLight, projectFn);
+      // Keep just-finished routes on screen until the saved image includes them
+      for (let i = painted; i < done; i++) {
+        const tr = trips[i];
+        if (tr.p.length >= 6) addTrip(pathsByMode[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
+      }
 
       // Trips from the last 18 hours get a highlight
       for (let i = done - 1; i >= 0 && t - trips[i].t0 < 72 * 3600; i--) {
