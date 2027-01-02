@@ -64,7 +64,11 @@
     lastCalloutTripIdx: -1,
     calloutHideTimer: null,
     lastFrameMs: 0,
-    camBusyUntil: 0,
+    cam: null,
+    holdToken: 0,
+    exporting: false,
+    exportStop: false,
+    exportClock: 0,
     lastZoomMs: 0,
     currentHead: null,
     tileErrors: 0,
@@ -127,6 +131,9 @@
     zoomControl: false,
     preferCanvas: true,
     worldCopyJump: false,
+    // Fractional zoom lets the camera glide; no CSS zoom animation, so map and routes never drift apart
+    zoomSnap: 0,
+    zoomAnimation: false,
     minZoom: 2,
     maxZoom: 18,
     attributionControl: true
@@ -136,6 +143,37 @@
 
   let currentTileLayer = null;
   let basemapRequest = 0;
+  let basemapReady = Promise.resolve();
+
+  function glMap() {
+    return currentTileLayer && currentTileLayer.getMaplibreMap ? currentTileLayer.getMaplibreMap() : null;
+  }
+
+  // Resolves once the visible map has finished drawing (or after a timeout, so nothing can hang)
+  async function waitForMap(timeoutMs = 8000) {
+    const timeout = new Promise(resolve => setTimeout(resolve, timeoutMs));
+    await Promise.race([basemapReady, timeout]);
+    const gl = glMap();
+    let drawn = Promise.resolve();
+    if (gl) {
+      if (!(gl.loaded() && gl.areTilesLoaded())) drawn = new Promise(resolve => gl.once('idle', resolve));
+    } else if (currentTileLayer && currentTileLayer.isLoading && currentTileLayer.isLoading()) {
+      drawn = new Promise(resolve => currentTileLayer.once('load', resolve));
+    }
+    await Promise.race([drawn, timeout]);
+  }
+
+  // Start playback only when there is a map under the route
+  function playWhenMapReady() {
+    updatePlayUI(false);
+    const token = state.holdToken;
+    showToast('Loading map\u2026', 8000);
+    waitForMap().then(() => {
+      if (token !== state.holdToken) return; // the user did something else meanwhile
+      $('toast').hidden = true;
+      updatePlayUI(true);
+    });
+  }
   const OFM_STYLES = { dark: 'dark', voyager: 'liberty', light: 'positron' };
   const OFM_ATTRIBUTION = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
 
@@ -156,6 +194,7 @@
     const request = ++basemapRequest;
 
     removeBasemapLayer();
+    basemapReady = Promise.resolve();
     state.usingOsmFallback = false;
     document.body.classList.remove('osm-dark');
     document.body.classList.toggle('theme-light', style === 'light');
@@ -182,7 +221,7 @@
       });
       currentTileLayer = layer.addTo(map);
     } else {
-      loadEnglishBasemap(style, request);
+      basemapReady = loadEnglishBasemap(style, request);
     }
     renderFrame();
   }
@@ -381,6 +420,7 @@
   // --- Range Selection ---
   function buildRange(rangeKey, autoStart = false, labelPrefix = '') {
     if (!DATA) return;
+    stopCamera();
     state.rangeKey = rangeKey;
     state.ripples = [];
     state.seenPlaces.clear();
@@ -459,9 +499,10 @@
 
     state.progress = 0;
     state.currentT = state.minT;
-    updatePlayUI(autoStart);
     updateHUD(state.currentT, true);
     renderFrame();
+    if (autoStart && !state.onWelcome) playWhenMapReady();
+    else updatePlayUI(autoStart);
   }
 
   // Space covered by the panels, so routes are framed in the part you can actually see
@@ -809,7 +850,7 @@
       if (!forceAll && !state.seenPlaces.has(v[2]) && state.playing) {
         const p = DATA.places[v[2]];
         state.ripples.push({
-          lat: p[0], lng: p[1], born: performance.now(),
+          lat: p[0], lng: p[1], born: animNow(),
           color: p[2] === 1 ? '#38bdf8' : p[2] === 2 ? '#fbbf24' : '#c084fc',
           big: p[2] !== 0 || visitedNow.size < 40
         });
@@ -867,22 +908,59 @@
     ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
   }
 
+  function animNow() { return state.exporting ? state.exportClock : performance.now(); }
   function project(lat, lng) { return map.latLngToContainerPoint([lat, lng]); }
 
-  // Finished trips only need projecting again when the map view changes
-  let trail = { key: '', trips: null, next: 0, paths: null };
-  function finishedTrails(trips, t, projectFn) {
+  // Finished trips are painted once into their own image, then copied each frame
+  const layerCanvas = document.createElement('canvas');
+  const layerCtx = layerCanvas.getContext('2d');
+  let layer = { trips: null, paths: null, count: 0, painted: -1, view: '', style: '', at: 0, anchor: null, zoom: 0 };
+  let finished = { trips: null, count: 0 };
+
+  function finishedCount(trips, t) {
+    let n = finished.trips === trips ? finished.count : 0;
+    while (n > 0 && trips[n - 1].t1 > t) n--;
+    while (n < trips.length && trips[n].t1 <= t) n++;
+    finished = { trips, count: n };
+    return n;
+  }
+
+  function drawFinished(targetCtx, count, trips, width, height, nowMs, isLight, projectFn) {
     const c = map.getCenter();
-    const key = `${map.getZoom()}|${c.lat}|${c.lng}|${canvasW}x${canvasH}`;
-    const rewound = trail.next > 0 && trips[trail.next - 1] && trips[trail.next - 1].t1 > t;
-    if (trail.key !== key || trail.trips !== trips || rewound) {
-      trail = { key, trips, next: 0, paths: MODE_META.map(() => new Path2D()) };
+    const view = `${map.getZoom()}|${c.lat}|${c.lng}|${width}x${height}`;
+    const style = `${state.palette}|${state.showGlow}|${isLight}`;
+    const stale = layer.trips !== trips || layer.style !== style || count < layer.count;
+    const moved = layer.view !== view;
+    // Live playback may stretch the old image for a moment during a camera move; exports never do
+    const stretch = !stale && moved && state.cam && !state.exporting && nowMs - layer.at < 180;
+
+    if (!stretch) {
+      if (stale || moved) {
+        layer = { trips, paths: MODE_META.map(() => new Path2D()), count: 0, painted: -1, view, style, at: 0,
+          anchor: map.containerPointToLatLng([0, 0]), zoom: map.getZoom() };
+      }
+      // New finished trips can wait a moment: the recent-trip highlight already shows them
+      if (layer.painted < 0 || (layer.painted !== count && (state.exporting || !state.playing || nowMs - layer.at > 700))) {
+        while (layer.count < count) {
+          const tr = trips[layer.count++];
+          if (tr.p.length >= 6) addTrip(layer.paths[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
+        }
+        layerCanvas.width = Math.max(1, Math.round(width * canvasDpr));
+        layerCanvas.height = Math.max(1, Math.round(height * canvasDpr));
+        layerCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
+        layerCtx.lineCap = 'round';
+        layerCtx.lineJoin = 'round';
+        layerCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
+        strokeTrails(layerCtx, layer.paths, isLight);
+        layer.painted = count;
+        layer.at = nowMs;
+      }
+      targetCtx.drawImage(layerCanvas, 0, 0, width, height);
+    } else {
+      const origin = projectFn(layer.anchor.lat, layer.anchor.lng);
+      const scale = Math.pow(2, map.getZoom() - layer.zoom);
+      targetCtx.drawImage(layerCanvas, origin.x, origin.y, width * scale, height * scale);
     }
-    while (trail.next < trips.length && trips[trail.next].t1 <= t) {
-      const tr = trips[trail.next++];
-      if (tr.p.length >= 6) addTrip(trail.paths[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
-    }
-    return trail;
   }
 
   function addTrip(path, p, maxIdx, headPt, projectFn) {
@@ -914,30 +992,9 @@
     }
   }
 
-  // Finished trails are painted once into their own image, then copied each frame
-  const layerCanvas = document.createElement('canvas');
-  const layerCtx = layerCanvas.getContext('2d');
-  let layer = { trail: null, count: -1, style: '', at: 0 };
-  function finishedLayer(done, width, height, nowMs, isLight) {
-    const style = `${state.palette}|${state.showGlow}|${isLight}`;
-    const moved = layer.trail !== done || layer.style !== style;
-    // New finished trips can wait a moment: the recent-trip highlight already shows them
-    if (moved || (layer.count !== done.next && (nowMs - layer.at > 700 || !state.playing))) {
-      layerCanvas.width = Math.max(1, Math.round(width * canvasDpr));
-      layerCanvas.height = Math.max(1, Math.round(height * canvasDpr));
-      layerCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
-      layerCtx.lineCap = 'round';
-      layerCtx.lineJoin = 'round';
-      layerCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
-      strokeTrails(layerCtx, done.paths, isLight);
-      layer = { trail: done, count: done.next, style, at: nowMs };
-    }
-    return layerCanvas;
-  }
-
   function renderFrame() {
     if (!DATA) { ctx.clearRect(0, 0, canvasW, canvasH); return; }
-    drawScene(ctx, canvasW, canvasH, performance.now(), project);
+    drawScene(ctx, canvasW, canvasH, animNow(), project);
   }
 
   function drawScene(targetCtx, width, height, nowMs, projectFn) {
@@ -972,13 +1029,13 @@
       targetCtx.lineJoin = 'round';
       targetCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
 
-      const done = finishedTrails(trips, t, projectFn);
+      const done = finishedCount(trips, t);
       const pathsByMode = MODE_META.map(() => new Path2D()); // in-progress trips only
       const activeTailSegments = [];
-      targetCtx.drawImage(finishedLayer(done, width, height, nowMs, isLight), 0, 0, width, height);
+      drawFinished(targetCtx, done, trips, width, height, nowMs, isLight, projectFn);
 
       // Trips from the last 18 hours get a highlight
-      for (let i = done.next - 1; i >= 0 && t - trips[i].t0 < 72 * 3600; i--) {
+      for (let i = done - 1; i >= 0 && t - trips[i].t0 < 72 * 3600; i--) {
         const tr = trips[i];
         const ageSec = Math.max(0, t - tr.t1);
         if (tr.p.length >= 6 && ageSec < 18 * 3600) {
@@ -987,7 +1044,7 @@
       }
 
       // Trips still in progress are drawn fresh every frame
-      for (let i = done.next; i < trips.length && trips[i].t0 <= t; i++) {
+      for (let i = done; i < trips.length && trips[i].t0 <= t; i++) {
         const tr = trips[i];
         if (tr.p.length < 6) continue;
         const isActive = tr.t1 > t;
@@ -1140,9 +1197,40 @@
   }
 
   function moveCamera(nowMs, center, zoom) {
-    if (zoom !== map.getZoom()) state.lastZoomMs = nowMs;
-    state.camBusyUntil = nowMs + 900;
-    map.setView(center, zoom, { animate: true, duration: 0.7 });
+    const fromZoom = map.getZoom();
+    const zoomChanged = Math.abs(zoom - fromZoom) > 0.001;
+    if (zoomChanged) state.lastZoomMs = nowMs;
+    state.cam = {
+      from: map.project(map.getCenter(), 0), to: map.project(center, 0),
+      fromZoom, toZoom: zoom, zoomChanged, elapsed: 0, duration: zoomChanged ? 1100 : 700
+    };
+    map._moveStart(zoomChanged, false);
+  }
+
+  // Move the map and repaint it in the same frame as the routes
+  function stepCamera(dtMs) {
+    const cam = state.cam;
+    if (!cam) return;
+    cam.elapsed += dtMs;
+    const k = Math.min(1, cam.elapsed / cam.duration);
+    const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+    const zoom = cam.fromZoom + (cam.toZoom - cam.fromZoom) * e;
+    // While zooming, shift the centre in step with the scale so the target never swings off screen
+    const w = cam.zoomChanged
+      ? (1 - Math.pow(2, cam.fromZoom - zoom)) / (1 - Math.pow(2, cam.fromZoom - cam.toZoom))
+      : e;
+    const point = cam.from.add(cam.to.subtract(cam.from).multiplyBy(w));
+    map._move(map.unproject(point, 0), zoom, { pinch: true });
+    const gl = glMap();
+    if (gl && gl.redraw) gl.redraw();
+    if (k >= 1) stopCamera();
+  }
+
+  function stopCamera() {
+    const cam = state.cam;
+    if (!cam) return;
+    state.cam = null;
+    map._moveEnd(cam.zoomChanged);
   }
 
   // Auto-Follow frames the whole current trip once, instead of chasing the moving dot
@@ -1156,12 +1244,12 @@
     const pad = viewPadding();
     const size = map.getSize();
     const zoom = map.getZoom();
-    const fit = Math.min(10, map.getBoundsZoom(bounds, false, L.point(pad.left + pad.right, pad.top + pad.bottom)));
+    const fit = Math.min(10, Math.floor(map.getBoundsZoom(bounds, false, L.point(pad.left + pad.right, pad.top + pad.bottom))));
     const nw = map.latLngToContainerPoint(bounds.getNorthWest());
     const se = map.latLngToContainerPoint(bounds.getSouthEast());
     const inside = nw.x >= pad.left && nw.y >= pad.top && se.x <= size.x - pad.right && se.y <= size.y - pad.bottom;
     // Zoom back in only when it is worth it (2+ levels) and the view has been still for a while
-    const zoomIn = fit - zoom >= 2 && nowMs - state.lastZoomMs > 4000;
+    const zoomIn = fit - zoom >= 1.5 && nowMs - state.lastZoomMs > 4000;
     if (inside && !zoomIn) return;
 
     const nextZoom = zoomIn ? fit : Math.min(zoom, fit);
@@ -1172,7 +1260,7 @@
 
   function updateCamera(nowMs) {
     if (state.onWelcome || state.camera === 'overview' || !state.currentHead) return;
-    if (nowMs < state.camBusyUntil) return; // let the current move finish
+    if (state.cam) return; // let the current move finish
 
     const h = state.currentHead;
     if (state.camera === 'follow') { followTrip(nowMs, h); return; }
@@ -1184,6 +1272,13 @@
 
   // --- Animation Loop ---
   function tick(nowMs) {
+    if (state.exporting) { requestAnimationFrame(tick); return; } // the exporter draws its own frames
+    const frameMs = Math.min(100, nowMs - (state.lastTickMs || nowMs));
+    state.lastTickMs = nowMs;
+    if (state.cam) {
+      stepCamera(frameMs);
+      if (!state.playing) renderFrame();
+    }
     if (DATA && state.playing) {
       const dt = Math.min(0.1, (nowMs - state.lastFrameMs) / 1000);
       state.lastFrameMs = nowMs;
@@ -1216,14 +1311,12 @@
       renderFrame();
     }
 
-    if (isRecordingActive()) {
-      compositeExportFrame(nowMs);
-      pushVideoFrameIfMuxing(nowMs);
-    }
+    if (isRecordingActive()) compositeExportFrame();
     requestAnimationFrame(tick);
   }
 
   function updatePlayUI(playing) {
+    state.holdToken++;
     state.playing = playing;
     state.lastFrameMs = performance.now();
     $('playIcon').style.display = playing ? 'none' : 'block';
@@ -1233,13 +1326,12 @@
 
   // --- Video Export (MP4 via WebCodecs + mp4-muxer, native MediaRecorder MP4, or WebM fallback) ---
   let recorder = null, recMode = null, recExt = 'mp4', recordedChunks = [], recStartMs = 0, recInterval = null;
-  let mp4Muxer = null, mp4Target = null, mp4Encoder = null, mp4FrameCount = 0, mp4LastFrameMs = 0, mp4TimeUs = 0, mp4Stopping = false;
+  let mp4Error = null;
   const exportCanvas = document.createElement('canvas');
   const exportCtx = exportCanvas.getContext('2d');
 
   function isRecordingActive() {
-    return (recMode === 'muxer' && mp4Encoder && !mp4Stopping) ||
-           (recMode === 'mediarecorder' && recorder && recorder.state === 'recording');
+    return recMode === 'mediarecorder' && recorder && recorder.state === 'recording';
   }
 
   function downloadBlob(blob, filename) {
@@ -1258,7 +1350,6 @@
     $('recordBtn').classList.remove('recording');
     clearInterval(recInterval);
     recMode = null;
-    mp4Stopping = false;
   }
 
   function startRecordingUI(extLabel) {
@@ -1348,27 +1439,18 @@
     exportCtx.restore();
   }
 
-  function pushVideoFrameIfMuxing(nowMs) {
-    if (recMode !== 'muxer' || !mp4Encoder || mp4Stopping) return;
-    if (nowMs - mp4LastFrameMs < 32) return;
-    // Stamp frames with elapsed time (capped like the animation step) so playback speed matches the replay
-    if (mp4LastFrameMs) mp4TimeUs += Math.round(Math.min(100, nowMs - mp4LastFrameMs) * 1000);
-    mp4LastFrameMs = nowMs;
-    try {
-      const frame = new VideoFrame(exportCanvas, { timestamp: mp4TimeUs, duration: Math.round(1e6 / 30) });
-      mp4Encoder.encode(frame, { keyFrame: mp4FrameCount % 60 === 0 });
-      frame.close();
-      mp4FrameCount++;
-    } catch (err) {
-      console.error('MP4 frame encode error:', err);
-      stopRecording();
-      showToast('MP4 encoding interrupted.');
-    }
+  // Yield to the browser without the one-second throttling that timers get in hidden tabs
+  function nextTask() {
+    return new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+      channel.port2.postMessage(0);
+    });
   }
 
   async function tryStartMuxerMP4(ew, eh) {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' || typeof Mp4Muxer === 'undefined') return false;
-    const candidates = ['avc1.4d002a', 'avc1.640028', 'avc1.420028', 'avc1.42001f'];
+    const candidates = ['avc1.4d002a', 'avc1.640028', 'avc1.640033', 'avc1.420028', 'avc1.42001f'];
     let chosenConfig = null;
     for (const codec of candidates) {
       const cfg = { codec, width: ew, height: eh, bitrate: 6_000_000, framerate: 30 };
@@ -1379,27 +1461,97 @@
     }
     if (!chosenConfig) return false;
 
-    mp4Target = new Mp4Muxer.ArrayBufferTarget();
-    mp4Muxer = new Mp4Muxer.Muxer({
-      target: mp4Target,
+    const target = new Mp4Muxer.ArrayBufferTarget();
+    const muxer = new Mp4Muxer.Muxer({
+      target,
       video: { codec: 'avc', width: ew, height: eh },
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset'
     });
-    mp4FrameCount = 0; mp4LastFrameMs = 0; mp4TimeUs = 0; mp4Stopping = false;
-    mp4Encoder = new VideoEncoder({
-      output: (chunk, meta) => mp4Muxer.addVideoChunk(chunk, meta),
-      error: err => { console.error(err); showToast('MP4 encoder error.'); finishRecordingUI(); }
+    mp4Error = null;
+    const encoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: err => { mp4Error = err; }
     });
-    mp4Encoder.configure(chosenConfig);
+    encoder.configure(chosenConfig);
 
-    recMode = 'muxer'; recExt = 'mp4';
-    startRecordingUI('MP4');
-    showToast('Recording MP4 (H.264) — will auto-save at end of replay.');
+    recMode = 'muxer';
+    renderMP4(encoder, muxer, target);
     return true;
   }
 
+  // Draw every frame of the replay one by one. A slow device takes longer, but no frame is skipped.
+  async function renderMP4(encoder, muxer, target) {
+    const fps = 30;
+    const frameMs = 1000 / fps;
+    const total = Math.max(1, Math.round(state.durationSec * fps));
+
+    updatePlayUI(false);
+    stopCamera();
+    state.exporting = true;
+    state.exportStop = false;
+    state.exportClock = 0;
+    state.lastZoomMs = 0;
+    state.progress = 0;
+    state.currentT = state.minT;
+    state.seenPlaces.clear();
+    state.ripples = [];
+    if (state.camera === 'overview') fitActiveBounds(false);
+    document.body.classList.add('exporting');
+    $('recIndicator').hidden = false;
+    $('recordBtn').classList.add('recording');
+    $('recTimer').textContent = 'Preparing map\u2026';
+
+    let frames = 0;
+    try {
+      await waitForMap();
+      for (let i = 0; i <= total && !state.exportStop; i++) {
+        state.exportClock = i * frameMs;
+        state.progress = i / total;
+        state.currentT = i === total ? state.maxT : progressToTime(state.progress);
+        updateHUD(state.currentT);
+        updateCamera(state.exportClock);
+        stepCamera(frameMs);
+
+        const gl = glMap();
+        const loading = gl ? !gl.areTilesLoaded() : currentTileLayer?.isLoading?.();
+        if (loading) await waitForMap(1500);
+        if (gl && gl.redraw) gl.redraw();
+        renderFrame();
+        compositeExportFrame();
+
+        if (mp4Error) throw mp4Error;
+        const frame = new VideoFrame(exportCanvas, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
+        encoder.encode(frame, { keyFrame: i % 60 === 0 });
+        frame.close();
+        frames++;
+        $('recTimer').textContent = `Exporting ${Math.round((i / total) * 100)}%`;
+        do { await nextTask(); } while (encoder.encodeQueueSize > 8 && !mp4Error);
+      }
+
+      await encoder.flush();
+      if (mp4Error) throw mp4Error;
+      muxer.finalize();
+      const blob = new Blob([target.buffer], { type: 'video/mp4' });
+      const filename = `timeline-${state.rangeKey}.mp4`;
+      downloadBlob(blob, filename);
+      showToast(`Saved ${filename}! (${(blob.size / 1024 / 1024).toFixed(1)} MB)`);
+    } catch (err) {
+      console.error('MP4 export failed after', frames, 'frames:', err);
+      showToast('Failed to export MP4.');
+    }
+
+    if (encoder.state !== 'closed') encoder.close();
+    stopCamera();
+    state.exporting = false;
+    document.body.classList.remove('exporting');
+    finishRecordingUI();
+    drawSparkline();
+    renderFrame();
+  }
+
   async function startRecording() {
+    if (state.exporting || recMode) return;
     const ew = Math.max(2, canvasW & ~1);
     const eh = Math.max(2, canvasH & ~1);
     exportCanvas.width = ew; exportCanvas.height = eh;
@@ -1408,7 +1560,7 @@
       if (await tryStartMuxerMP4(ew, eh)) return;
     } catch (err) {
       console.warn('WebCodecs MP4 unavailable:', err);
-      mp4Encoder = null; mp4Muxer = null; mp4Target = null;
+      recMode = null;
     }
 
     if (typeof MediaRecorder === 'undefined') {
@@ -1454,23 +1606,9 @@
     }
   }
 
-  async function stopRecording() {
-    if (recMode === 'muxer' && mp4Encoder && !mp4Stopping) {
-      mp4Stopping = true;
-      try {
-        await mp4Encoder.flush();
-        mp4Encoder.close();
-        mp4Muxer.finalize();
-        const blob = new Blob([mp4Target.buffer], { type: 'video/mp4' });
-        const filename = `timeline-${state.rangeKey}.mp4`;
-        downloadBlob(blob, filename);
-        showToast(`Saved ${filename}! (${(blob.size / 1024 / 1024).toFixed(1)} MB)`);
-      } catch (err) {
-        console.error(err);
-        showToast('Failed to finalize MP4 export.');
-      }
-      mp4Encoder = null; mp4Muxer = null; mp4Target = null;
-      finishRecordingUI();
+  function stopRecording() {
+    if (state.exporting) {
+      state.exportStop = true; // the export loop saves what it has
     } else if (recMode === 'mediarecorder' && recorder && recorder.state === 'recording') {
       recorder.stop();
     }
@@ -1558,7 +1696,9 @@
     redrawQueued = true;
     requestAnimationFrame(() => { redrawQueued = false; renderFrame(); });
   }
-  map.on('move zoom moveend zoomend', queueRedraw);
+  map.on('move zoom moveend zoomend', () => { if (!state.cam && !state.exporting) queueRedraw(); });
+  // A touch, drag or scroll by the user takes over from the automatic camera
+  ['pointerdown', 'wheel'].forEach(ev => map.getContainer().addEventListener(ev, stopCamera, { passive: true }));
   map.on('resize', () => { resizeCanvas(); queueRedraw(); });
   window.addEventListener('resize', () => { resizeCanvas(); drawSparkline(); renderFrame(); });
 
@@ -1647,6 +1787,7 @@
 
   document.querySelectorAll('[data-camera]').forEach(btn => {
     btn.addEventListener('click', () => {
+      stopCamera();
       state.camera = btn.dataset.camera;
       document.querySelectorAll('[data-camera]').forEach(b => b.classList.toggle('active', b === btn));
       if (state.camera === 'overview') fitActiveBounds(true);
@@ -1688,13 +1829,13 @@
   $('drawerCloseBtn').addEventListener('click', () => toggleDrawer(false));
 
   $('recordBtn').addEventListener('click', () => {
-    if (isRecordingActive()) stopRecording();
+    if (state.exporting || isRecordingActive()) stopRecording();
     else startRecording();
   });
   $('recStopBtn').addEventListener('click', stopRecording);
 
   window.addEventListener('keydown', e => {
-    if (state.onWelcome || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (state.exporting || state.onWelcome || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.code === 'Space') { e.preventDefault(); $('playBtn').click(); }
     else if (e.key === 'r' || e.key === 'R') $('restartBtn').click();
     else if (e.key === 'e' || e.key === 'E') $('fullPathBtn').click();

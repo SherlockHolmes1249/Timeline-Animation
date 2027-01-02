@@ -1445,3 +1445,6 @@ body.theme-light .pill-toggle.active { background: #0284c7; color: #fff; }
   .insights-drawer { bottom: 70px; width: 360px; }
   .popover { left: auto; width: 304px; }
 }
+
+/* While a video is being rendered, only the stop button stays active */
+body.exporting #map, body.exporting .app-only, body.exporting .popover { pointer-events: none; }
