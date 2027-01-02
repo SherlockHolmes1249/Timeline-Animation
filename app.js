@@ -36,7 +36,6 @@
     availableYears: [],
     basemap: 'dark',
     cartoKey: initialCartoKey,
-    camera: 'overview',
     palette: 'mode',
     smartPace: true,
     durationSec: 60,
@@ -64,7 +63,11 @@
     lastCalloutTripIdx: -1,
     calloutHideTimer: null,
     lastFrameMs: 0,
-    lastCamUpdateMs: 0,
+    cam: null,
+    holdToken: 0,
+    exporting: false,
+    exportStop: false,
+    exportClock: 0,
     currentHead: null,
     tileErrors: 0,
     usingOsmFallback: false
@@ -104,6 +107,9 @@
     return n.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
   }
   function formatInt(n) { return Math.round(n).toLocaleString('en-US'); }
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
   function modeColor(m) {
     const arr = PALETTES[state.palette] || PALETTES.mode;
     return arr[m] || arr[0];
@@ -123,6 +129,9 @@
     zoomControl: false,
     preferCanvas: true,
     worldCopyJump: false,
+    // Fractional zoom fits the route exactly; no CSS zoom animation, so map and routes never drift apart
+    zoomSnap: 0,
+    zoomAnimation: false,
     minZoom: 2,
     maxZoom: 18,
     attributionControl: true
@@ -131,28 +140,66 @@
   L.control.zoom({ position: 'bottomleft' }).addTo(map);
 
   let currentTileLayer = null;
+  let basemapRequest = 0;
+  let basemapReady = Promise.resolve();
+
+  function glMap() {
+    return currentTileLayer && currentTileLayer.getMaplibreMap ? currentTileLayer.getMaplibreMap() : null;
+  }
+
+  // Resolves once the visible map has finished drawing (or after a timeout, so nothing can hang)
+  async function waitForMap(timeoutMs = 8000) {
+    const timeout = new Promise(resolve => setTimeout(resolve, timeoutMs));
+    await Promise.race([basemapReady, timeout]);
+    const gl = glMap();
+    let drawn = Promise.resolve();
+    if (gl) {
+      if (!(gl.loaded() && gl.areTilesLoaded())) drawn = new Promise(resolve => gl.once('idle', resolve));
+    } else if (currentTileLayer && currentTileLayer.isLoading && currentTileLayer.isLoading()) {
+      drawn = new Promise(resolve => currentTileLayer.once('load', resolve));
+    }
+    await Promise.race([drawn, timeout]);
+  }
+
+  // Start playback only when there is a map under the route
+  function playWhenMapReady() {
+    updatePlayUI(false);
+    const token = state.holdToken;
+    showToast('Loading map\u2026', 8000);
+    waitForMap().then(() => {
+      if (token !== state.holdToken) return; // the user did something else meanwhile
+      $('toast').hidden = true;
+      updatePlayUI(true);
+    });
+  }
+  const OFM_STYLES = { dark: 'dark', voyager: 'liberty', light: 'positron' };
+  const OFM_ATTRIBUTION = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+
   function getCartoUrl(style, key) {
-    const mapStyle = style === 'voyager' ? 'voyager' : style === 'light' ? 'positron' : 'dark_all';
+    const mapStyle = style === 'voyager' ? 'voyager' : style === 'light' ? 'light_all' : 'dark_all';
     return `https://{s}.basemaps.cartocdn.com/rastertiles/${mapStyle}/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(key)}`;
+  }
+
+  function removeBasemapLayer() {
+    if (currentTileLayer) map.removeLayer(currentTileLayer);
+    currentTileLayer = null;
   }
 
   function applyBasemap(style, key) {
     state.basemap = style;
     state.cartoKey = (key || '').trim();
     state.tileErrors = 0;
+    const request = ++basemapRequest;
 
-    if (currentTileLayer) {
-      map.removeLayer(currentTileLayer);
-      currentTileLayer = null;
-    }
-
+    removeBasemapLayer();
+    basemapReady = Promise.resolve();
+    state.usingOsmFallback = false;
+    document.body.classList.remove('osm-dark');
     document.body.classList.toggle('theme-light', style === 'light');
     $('map').style.background = style === 'light' ? '#eef2f6' : style === 'voyager' ? '#d4e2ea' : '#070b12';
 
     if (state.cartoKey) {
-      // Use crisp Carto Basemaps when a key is provided
-      state.usingOsmFallback = false;
-      document.body.classList.remove('osm-dark');
+      // Use Carto raster basemaps when a key is provided
       const layer = L.tileLayer(getCartoUrl(style, state.cartoKey), {
         subdomains: 'abcd',
         maxZoom: 19,
@@ -160,23 +207,58 @@
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
       });
       layer.on('tileload', () => {
-        $('tileStatus').innerHTML = `Connected to Carto (${style === 'dark' ? 'Dark Matter' : style === 'light' ? 'Positron' : 'Voyager'}).`;
+        $('tileStatus').textContent = `Connected to Carto (${style === 'dark' ? 'Dark Matter' : style === 'light' ? 'Positron' : 'Voyager'}).`;
       });
       layer.on('tileerror', () => {
         state.tileErrors++;
-        if (state.tileErrors === 6 && !state.usingOsmFallback) {
-          switchToOsmTiles(style, 'Carto key rejected or unreachable — using free OpenStreetMap tiles.');
+        if (state.tileErrors === 6 && request === basemapRequest) {
+          state.cartoKey = '';
+          removeBasemapLayer();
+          loadEnglishBasemap(style, request);
         }
       });
       currentTileLayer = layer.addTo(map);
     } else {
-      switchToOsmTiles(style, 'Using free OpenStreetMap tiles. Paste a free <a href="https://carto.com/basemaps/apikey/" target="_blank" rel="noopener">Carto key</a> for Carto basemaps.');
+      basemapReady = loadEnglishBasemap(style, request);
     }
     renderFrame();
   }
 
-  function switchToOsmTiles(style, statusHtml) {
-    if (currentTileLayer) map.removeLayer(currentTileLayer);
+  // Free vector map (no key) with every place label switched to English
+  async function loadEnglishBasemap(style, request) {
+    $('tileStatus').textContent = 'Loading English map\u2026';
+    try {
+      if (!window.maplibregl || !L.maplibreGL) throw new Error('MapLibre unavailable');
+      const res = await fetch(`https://tiles.openfreemap.org/styles/${OFM_STYLES[style]}`);
+      if (!res.ok) throw new Error(`Style request failed (${res.status})`);
+      const glStyle = await res.json();
+      if (request !== basemapRequest) return;
+
+      for (const layer of glStyle.layers) {
+        const field = layer.layout && layer.layout['text-field'];
+        // Leave road-number shields alone; only rewrite name labels
+        if (field && JSON.stringify(field).includes('name')) {
+          layer.layout['text-field'] = ['coalesce', ['get', 'name_en'], ['get', 'name:en'], ['get', 'name:latin'], ['get', 'name']];
+        }
+      }
+
+      currentTileLayer = L.maplibreGL({
+        style: glStyle,
+        attribution: OFM_ATTRIBUTION,
+        // Needed so video export can copy the map pixels
+        canvasContextAttributes: { preserveDrawingBuffer: true }
+      }).addTo(map);
+      $('tileStatus').textContent = 'Using free OpenFreeMap tiles with English labels.';
+    } catch (err) {
+      if (request !== basemapRequest) return;
+      console.warn('English basemap unavailable:', err);
+      removeBasemapLayer();
+      switchToOsmTiles(style, 'English map unavailable, so showing OpenStreetMap tiles (local-language labels).');
+    }
+    renderFrame();
+  }
+
+  function switchToOsmTiles(style, statusText) {
     state.usingOsmFallback = true;
     document.body.classList.toggle('osm-dark', style === 'dark');
     currentTileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -184,7 +266,7 @@
       crossOrigin: 'anonymous',
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     }).addTo(map);
-    $('tileStatus').innerHTML = statusHtml;
+    $('tileStatus').textContent = statusText;
   }
 
   // --- Load a Parsed Dataset into the App ---
@@ -414,9 +496,29 @@
 
     state.progress = 0;
     state.currentT = state.minT;
-    updatePlayUI(autoStart);
     updateHUD(state.currentT, true);
     renderFrame();
+    if (autoStart && !state.onWelcome) playWhenMapReady();
+    else updatePlayUI(autoStart);
+  }
+
+  // Space covered by the panels, so routes are framed in the part you can actually see
+  function viewPadding() {
+    // In a video only the stats box (top left) and the credit line cover the map
+    if (exportLayout) {
+      return exportLayout.height > exportLayout.width
+        ? { left: 40, top: 180, right: 40, bottom: 60 }
+        : { left: 320, top: 50, right: 50, bottom: 60 };
+    }
+    const w = window.innerWidth, h = window.innerHeight;
+    if (w <= 700 || h <= 500) {
+      const hud = $('hudPanel').getBoundingClientRect();
+      const dock = $('playbackDock').getBoundingClientRect();
+      return h > w
+        ? { left: 24, top: hud.bottom + 16, right: 24, bottom: h - dock.top + 16 }
+        : { left: hud.right + 16, top: 60, right: 24, bottom: h - dock.top + 12 };
+    }
+    return { left: w > 900 ? 330 : 30, top: 75, right: state.drawerOpen && w > 900 ? 380 : 40, bottom: 110 };
   }
 
   function fitActiveBounds(animate = false) {
@@ -432,12 +534,10 @@
         if (ln > maxLng) maxLng = ln;
       }
     }
+    const pad = viewPadding();
     const opts = state.onWelcome
       ? { paddingTopLeft: [40, 40], paddingBottomRight: [40, 40] }
-      : {
-          paddingTopLeft: [window.innerWidth > 900 ? 330 : 30, 75],
-          paddingBottomRight: [state.drawerOpen && window.innerWidth > 900 ? 380 : 40, 110]
-        };
+      : { paddingTopLeft: [pad.left, pad.top], paddingBottomRight: [pad.right, pad.bottom] };
     if (animate) map.flyToBounds([[minLat, minLng], [maxLat, maxLng]], { ...opts, duration: 0.7 });
     else map.fitBounds([[minLat, minLng], [maxLat, maxLng]], { ...opts, animate: false });
   }
@@ -589,7 +689,7 @@
       ? memSorted.map(m => `
           <button class="list-card" data-t0="${m.t0}" data-t1="${m.t1}" type="button">
             <div class="list-card-main">
-              <span class="list-card-title">${memoryHeadline(m)}</span>
+              <span class="list-card-title">${escapeHtml(memoryHeadline(m))}</span>
               <span class="list-card-sub">${formatDateShort(m.t0)} · ${m.kmFromOrigin} km from origin</span>
             </div>
             <span class="list-card-badge">${formatNum(m.totalKm, 0)} km</span>
@@ -617,7 +717,7 @@
       return `
         <button class="list-card" data-lat="${p.lat}" data-lng="${p.lng}" type="button">
           <div class="list-card-main">
-            <span class="list-card-title">${p.name}</span>
+            <span class="list-card-title">${escapeHtml(p.name)}</span>
             <span class="list-card-sub">${hrs > 0 ? formatInt(hrs) + ' hrs total' : p.mins + ' min total'}</span>
           </div>
           <span class="list-card-badge">${p.count} visits</span>
@@ -753,7 +853,7 @@
       if (!forceAll && !state.seenPlaces.has(v[2]) && state.playing) {
         const p = DATA.places[v[2]];
         state.ripples.push({
-          lat: p[0], lng: p[1], born: performance.now(),
+          lat: p[0], lng: p[1], born: animNow(),
           color: p[2] === 1 ? '#38bdf8' : p[2] === 2 ? '#fbbf24' : '#c084fc',
           big: p[2] !== 0 || visitedNow.size < 40
         });
@@ -801,21 +901,95 @@
 
   // --- Canvas Scene ---
   let canvasW = 0, canvasH = 0, canvasDpr = 1;
+  let exportLayout = null; // fixed video size while exporting, independent of the window
   function resizeCanvas() {
     const rect = map.getContainer().getBoundingClientRect();
-    canvasDpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvasW = Math.round(rect.width);
-    canvasH = Math.round(rect.height);
+    canvasDpr = exportLayout ? exportLayout.scale : Math.min(window.devicePixelRatio || 1, 2);
+    canvasW = exportLayout ? exportLayout.width : Math.round(rect.width);
+    canvasH = exportLayout ? exportLayout.height : Math.round(rect.height);
     canvas.width = Math.round(canvasW * canvasDpr);
     canvas.height = Math.round(canvasH * canvasDpr);
     ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
   }
 
+  function animNow() { return state.exporting ? state.exportClock : performance.now(); }
   function project(lat, lng) { return map.latLngToContainerPoint([lat, lng]); }
+
+  // Finished trips are painted once into their own image, then copied each frame
+  const layerCanvas = document.createElement('canvas');
+  const layerCtx = layerCanvas.getContext('2d');
+  let layer = { trips: null, paths: null, count: 0, painted: -1, view: '', style: '', at: 0, anchor: null, zoom: 0 };
+  let finished = { trips: null, count: 0 };
+
+  function finishedCount(trips, t) {
+    let n = finished.trips === trips ? finished.count : 0;
+    while (n > 0 && trips[n - 1].t1 > t) n--;
+    while (n < trips.length && trips[n].t1 <= t) n++;
+    finished = { trips, count: n };
+    return n;
+  }
+
+  function drawFinished(targetCtx, count, trips, width, height, nowMs, isLight, projectFn) {
+    const c = map.getCenter();
+    const view = `${map.getZoom()}|${c.lat}|${c.lng}|${width}x${height}`;
+    const style = `${state.palette}|${state.showGlow}|${isLight}`;
+    const stale = layer.trips !== trips || layer.style !== style || count < layer.count;
+    const moved = layer.view !== view;
+    if (stale || moved) {
+      layer = { trips, paths: MODE_META.map(() => new Path2D()), count: 0, painted: -1, view, style, at: 0 };
+    }
+    // Repainting is batched; trips not in the image yet are drawn fresh by the caller
+    if (layer.painted < 0 || (layer.painted !== count && (state.exporting || !state.playing || nowMs - layer.at > 700))) {
+      while (layer.count < count) {
+        const tr = trips[layer.count++];
+        if (tr.p.length >= 6) addTrip(layer.paths[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
+      }
+      layerCanvas.width = Math.max(1, Math.round(width * canvasDpr));
+      layerCanvas.height = Math.max(1, Math.round(height * canvasDpr));
+      layerCtx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
+      layerCtx.lineCap = 'round';
+      layerCtx.lineJoin = 'round';
+      layerCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
+      strokeTrails(layerCtx, layer.paths, isLight);
+      layer.painted = count;
+      layer.at = nowMs;
+    }
+    targetCtx.drawImage(layerCanvas, 0, 0, width, height);
+    return layer.count;
+  }
+
+  function addTrip(path, p, maxIdx, headPt, projectFn) {
+    let last = projectFn(p[1], p[2]);
+    path.moveTo(last.x, last.y);
+    for (let k = 1; k <= maxIdx; k++) {
+      const pt = projectFn(p[k * 3 + 1], p[k * 3 + 2]);
+      if (k < maxIdx && Math.abs(pt.x - last.x) + Math.abs(pt.y - last.y) < 2) continue;
+      path.lineTo(pt.x, pt.y);
+      last = pt;
+    }
+    if (headPt) path.lineTo(headPt.x, headPt.y);
+  }
+
+  function strokeTrails(c, paths, isLight) {
+    if (state.showGlow && !isLight) {
+      for (let m = 0; m < MODE_META.length; m++) {
+        c.strokeStyle = modeColor(m);
+        c.globalAlpha = m === 1 ? 0.14 : 0.2;
+        c.lineWidth = (m === 2 || m === 3 || m === 6) ? 6.5 : 5;
+        c.stroke(paths[m]);
+      }
+    }
+    for (let m = 0; m < MODE_META.length; m++) {
+      c.strokeStyle = modeColor(m);
+      c.globalAlpha = isLight ? 0.58 : (m === 1 ? 0.44 : 0.58);
+      c.lineWidth = isLight ? 2.1 : 1.8;
+      c.stroke(paths[m]);
+    }
+  }
 
   function renderFrame() {
     if (!DATA) { ctx.clearRect(0, 0, canvasW, canvasH); return; }
-    drawScene(ctx, canvasW, canvasH, performance.now(), project);
+    drawScene(ctx, canvasW, canvasH, animNow(), project);
   }
 
   function drawScene(targetCtx, width, height, nowMs, projectFn) {
@@ -850,56 +1024,41 @@
       targetCtx.lineJoin = 'round';
       targetCtx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
 
-      const pathsByMode = MODE_META.map(() => new Path2D());
+      const done = finishedCount(trips, t);
+      const pathsByMode = MODE_META.map(() => new Path2D()); // in-progress trips only
       const activeTailSegments = [];
-
-      for (let i = 0; i < trips.length; i++) {
+      const painted = drawFinished(targetCtx, done, trips, width, height, nowMs, isLight, projectFn);
+      // Keep just-finished routes on screen until the saved image includes them
+      for (let i = painted; i < done; i++) {
         const tr = trips[i];
-        if (tr.t0 > t) break;
-        const p = tr.p;
-        const n = p.length / 3;
-        if (n < 2) continue;
+        if (tr.p.length >= 6) addTrip(pathsByMode[tr.m], tr.p, tr.p.length / 3 - 1, null, projectFn);
+      }
 
-        const isActive = tr.t1 > t;
+      // Trips from the last 18 hours get a highlight
+      for (let i = done - 1; i >= 0 && t - trips[i].t0 < 72 * 3600; i--) {
+        const tr = trips[i];
         const ageSec = Math.max(0, t - tr.t1);
-        const isRecent = !isActive && ageSec < 18 * 3600;
+        if (tr.p.length >= 6 && ageSec < 18 * 3600) {
+          activeTailSegments.unshift({ tr, maxIdx: tr.p.length / 3 - 1, headPt: null, isActive: false, fade: 1 - ageSec / (18 * 3600) });
+        }
+      }
 
-        const targetPath = pathsByMode[tr.m];
-        let maxIdx = n - 1, headPt = null;
+      // Trips still in progress are drawn fresh every frame
+      for (let i = done; i < trips.length && trips[i].t0 <= t; i++) {
+        const tr = trips[i];
+        if (tr.p.length < 6) continue;
+        const isActive = tr.t1 > t;
+        let maxIdx = tr.p.length / 3 - 1, headPt = null;
         if (isActive) {
           const interp = interpolateTrip(tr, t);
           maxIdx = interp.idx;
           headPt = projectFn(interp.lat, interp.lng);
         }
-
-        const firstPt = projectFn(p[1], p[2]);
-        targetPath.moveTo(firstPt.x, firstPt.y);
-        for (let k = 1; k <= maxIdx; k++) {
-          const pt = projectFn(p[k * 3 + 1], p[k * 3 + 2]);
-          targetPath.lineTo(pt.x, pt.y);
-        }
-        if (headPt) targetPath.lineTo(headPt.x, headPt.y);
-
-        if (isActive || isRecent) {
-          activeTailSegments.push({ tr, maxIdx, headPt, isActive, fade: isActive ? 1 : Math.max(0, 1 - ageSec / (18 * 3600)) });
-        }
+        addTrip(pathsByMode[tr.m], tr.p, maxIdx, headPt, projectFn);
+        activeTailSegments.push({ tr, maxIdx, headPt, isActive, fade: 1 });
       }
 
-      if (state.showGlow && !isLight) {
-        for (let m = 0; m < MODE_META.length; m++) {
-          targetCtx.strokeStyle = modeColor(m);
-          targetCtx.globalAlpha = m === 1 ? 0.14 : 0.2;
-          targetCtx.lineWidth = (m === 2 || m === 3 || m === 6) ? 6.5 : 5;
-          targetCtx.stroke(pathsByMode[m]);
-        }
-      }
-
-      for (let m = 0; m < MODE_META.length; m++) {
-        targetCtx.strokeStyle = modeColor(m);
-        targetCtx.globalAlpha = isLight ? 0.58 : (m === 1 ? 0.44 : 0.58);
-        targetCtx.lineWidth = isLight ? 2.1 : 1.8;
-        targetCtx.stroke(pathsByMode[m]);
-      }
+      strokeTrails(targetCtx, pathsByMode, isLight);
 
       for (const seg of activeTailSegments) {
         const p = seg.tr.p;
@@ -1037,28 +1196,9 @@
     c.closePath();
   }
 
-  function updateCamera(nowMs) {
-    if (state.onWelcome || state.camera === 'overview' || !state.currentHead) return;
-    if (nowMs - state.lastCamUpdateMs < 90) return;
-    state.lastCamUpdateMs = nowMs;
-
-    const h = state.currentHead;
-    if (state.camera === 'close') {
-      map.panTo([h.lat, h.lng], { animate: true, duration: 0.25, noMoveStart: true });
-      if (map.getZoom() < 10) map.setZoom(10, { animate: true });
-    } else if (state.camera === 'follow') {
-      const distFromHome = Parser.haversineKm(homePlace.lat, homePlace.lng, h.lat, h.lng);
-      const targetZoom = distFromHome > 500 ? 6 : distFromHome > 120 ? 8 : distFromHome > 40 ? 9 : 10;
-      const bounds = map.getBounds().pad(-0.22);
-      if (!bounds.contains([h.lat, h.lng]) || Math.abs(map.getZoom() - targetZoom) >= 1) {
-        map.panTo([h.lat, h.lng], { animate: true, duration: 0.55 });
-        if (Math.abs(map.getZoom() - targetZoom) >= 1) map.setZoom(targetZoom, { animate: true });
-      }
-    }
-  }
-
   // --- Animation Loop ---
   function tick(nowMs) {
+    if (state.exporting) { requestAnimationFrame(tick); return; } // the exporter draws its own frames
     if (DATA && state.playing) {
       const dt = Math.min(0.1, (nowMs - state.lastFrameMs) / 1000);
       state.lastFrameMs = nowMs;
@@ -1083,7 +1223,6 @@
       } else {
         state.currentT = progressToTime(state.progress);
         if (!state.onWelcome) updateHUD(state.currentT);
-        updateCamera(nowMs);
         drawSparkline();
         renderFrame();
       }
@@ -1091,14 +1230,12 @@
       renderFrame();
     }
 
-    if (isRecordingActive()) {
-      compositeExportFrame(nowMs);
-      pushVideoFrameIfMuxing(nowMs);
-    }
+    if (isRecordingActive()) compositeExportFrame();
     requestAnimationFrame(tick);
   }
 
   function updatePlayUI(playing) {
+    state.holdToken++;
     state.playing = playing;
     state.lastFrameMs = performance.now();
     $('playIcon').style.display = playing ? 'none' : 'block';
@@ -1108,13 +1245,12 @@
 
   // --- Video Export (MP4 via WebCodecs + mp4-muxer, native MediaRecorder MP4, or WebM fallback) ---
   let recorder = null, recMode = null, recExt = 'mp4', recordedChunks = [], recStartMs = 0, recInterval = null;
-  let mp4Muxer = null, mp4Target = null, mp4Encoder = null, mp4FrameCount = 0, mp4LastFrameMs = 0, mp4Stopping = false;
+  let mp4Error = null;
   const exportCanvas = document.createElement('canvas');
   const exportCtx = exportCanvas.getContext('2d');
 
   function isRecordingActive() {
-    return (recMode === 'muxer' && mp4Encoder && !mp4Stopping) ||
-           (recMode === 'mediarecorder' && recorder && recorder.state === 'recording');
+    return recMode === 'mediarecorder' && recorder && recorder.state === 'recording';
   }
 
   function downloadBlob(blob, filename) {
@@ -1133,7 +1269,6 @@
     $('recordBtn').classList.remove('recording');
     clearInterval(recInterval);
     recMode = null;
-    mp4Stopping = false;
   }
 
   function startRecordingUI(extLabel) {
@@ -1155,7 +1290,9 @@
   }
 
   function compositeExportFrame() {
-    const w = exportCanvas.width, h = exportCanvas.height;
+    const scale = exportLayout ? exportLayout.scale : 1;
+    const w = exportCanvas.width / scale, h = exportCanvas.height / scale;
+    exportCtx.setTransform(scale, 0, 0, scale, 0, 0);
     exportCtx.fillStyle = state.basemap === 'light' ? '#eef2f6' : '#070b12';
     exportCtx.fillRect(0, 0, w, h);
 
@@ -1165,6 +1302,11 @@
       exportCtx.save();
       if (state.usingOsmFallback && state.basemap === 'dark') {
         exportCtx.filter = 'invert(100%) hue-rotate(180deg) brightness(86%) contrast(94%) saturate(70%)';
+      }
+      const glCanvas = map.getContainer().querySelector('canvas.maplibregl-canvas');
+      if (glCanvas) {
+        const r = glCanvas.getBoundingClientRect();
+        exportCtx.drawImage(glCanvas, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
       }
       for (const img of tiles) {
         const r = img.getBoundingClientRect();
@@ -1198,6 +1340,16 @@
     exportCtx.fillStyle = '#94a3b8';
     exportCtx.fillText(`${$('hudTrips').textContent} trips · ${$('hudPlaces').textContent} places · ${$('hudModeName').textContent}`, 38, 128);
 
+    const credit = state.usingOsmFallback ? '\u00a9 OpenStreetMap contributors'
+      : state.cartoKey ? '\u00a9 OpenStreetMap contributors \u00a9 CARTO'
+      : 'OpenFreeMap \u00a9 OpenMapTiles \u00b7 Data from OpenStreetMap';
+    exportCtx.font = '500 10px "Space Grotesk", sans-serif';
+    const creditW = exportCtx.measureText(credit).width;
+    exportCtx.fillStyle = 'rgba(7, 11, 18, 0.72)';
+    exportCtx.fillRect(w - creditW - 14, h - 23, creditW + 14, 18);
+    exportCtx.fillStyle = '#cbd5e1';
+    exportCtx.fillText(credit, w - creditW - 7, h - 10);
+
     exportCtx.fillStyle = 'rgba(148, 163, 184, 0.25)';
     exportCtx.fillRect(0, h - 5, w, 5);
     const barGrad = exportCtx.createLinearGradient(0, 0, w, 0);
@@ -1208,67 +1360,166 @@
     exportCtx.restore();
   }
 
-  function pushVideoFrameIfMuxing(nowMs) {
-    if (recMode !== 'muxer' || !mp4Encoder || mp4Stopping) return;
-    if (nowMs - mp4LastFrameMs < 32) return;
-    mp4LastFrameMs = nowMs;
-    try {
-      const timestampUs = Math.round(mp4FrameCount * (1e6 / 30));
-      const frame = new VideoFrame(exportCanvas, { timestamp: timestampUs, duration: Math.round(1e6 / 30) });
-      mp4Encoder.encode(frame, { keyFrame: mp4FrameCount % 60 === 0 });
-      frame.close();
-      mp4FrameCount++;
-    } catch (err) {
-      console.error('MP4 frame encode error:', err);
-      stopRecording();
-      showToast('MP4 encoding interrupted.');
-    }
+  // Yield to the browser without the one-second throttling that timers get in hidden tabs
+  function nextTask() {
+    return new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+      channel.port2.postMessage(0);
+    });
   }
 
-  async function tryStartMuxerMP4(ew, eh) {
+  const nextFrames = () => new Promise(resolve => {
+    setTimeout(resolve, 300); // hidden tabs pause animation frames
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
+
+  // Lay the map out at the video's own size, so exports look the same on any screen
+  async function setExportLayout(layout) {
+    exportLayout = layout;
+    const el = map.getContainer();
+    Object.assign(el.style, layout
+      ? { right: 'auto', bottom: 'auto', width: `${layout.width}px`, height: `${layout.height}px` }
+      : { right: '', bottom: '', width: '', height: '' });
+    map.invalidateSize({ animate: false, pan: false });
+    resizeCanvas();
+    await nextFrames();
+    const gl = glMap();
+    if (gl && gl.setPixelRatio) {
+      gl.setPixelRatio(layout ? layout.scale : window.devicePixelRatio || 1);
+      gl.resize();
+      map.fire('move');
+    }
+    await nextFrames();
+  }
+
+  async function tryStartMuxerMP4() {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' || typeof Mp4Muxer === 'undefined') return false;
-    const candidates = ['avc1.4d002a', 'avc1.640028', 'avc1.420028', 'avc1.42001f'];
-    let chosenConfig = null;
-    for (const codec of candidates) {
-      const cfg = { codec, width: ew, height: eh, bitrate: 6_000_000, framerate: 30 };
-      try {
-        const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res && res.supported) { chosenConfig = res.config || cfg; break; }
-      } catch { /* next */ }
+    // 1080p first; 720p for devices whose encoder can't manage it
+    const portrait = window.innerHeight > window.innerWidth;
+    const candidates = ['avc1.640028', 'avc1.4d0028', 'avc1.420028', 'avc1.42001f'];
+    let chosenConfig = null, layout = null;
+    for (const scale of [1.5, 1]) {
+      const width = portrait ? 720 : 1280, height = portrait ? 1280 : 720;
+      for (const codec of candidates) {
+        const cfg = { codec, width: width * scale, height: height * scale, bitrate: scale > 1 ? 12_000_000 : 6_000_000, framerate: 30 };
+        try {
+          const res = await VideoEncoder.isConfigSupported(cfg);
+          if (res && res.supported) { chosenConfig = res.config || cfg; layout = { width, height, scale }; break; }
+        } catch { /* next */ }
+      }
+      if (chosenConfig) break;
     }
     if (!chosenConfig) return false;
+    const ew = layout.width * layout.scale, eh = layout.height * layout.scale;
+    exportCanvas.width = ew; exportCanvas.height = eh;
 
-    mp4Target = new Mp4Muxer.ArrayBufferTarget();
-    mp4Muxer = new Mp4Muxer.Muxer({
-      target: mp4Target,
+    const target = new Mp4Muxer.ArrayBufferTarget();
+    const muxer = new Mp4Muxer.Muxer({
+      target,
       video: { codec: 'avc', width: ew, height: eh },
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset'
     });
-    mp4FrameCount = 0; mp4LastFrameMs = 0; mp4Stopping = false;
-    mp4Encoder = new VideoEncoder({
-      output: (chunk, meta) => mp4Muxer.addVideoChunk(chunk, meta),
-      error: err => { console.error(err); showToast('MP4 encoder error.'); finishRecordingUI(); }
+    mp4Error = null;
+    const encoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: err => { mp4Error = err; }
     });
-    mp4Encoder.configure(chosenConfig);
+    encoder.configure(chosenConfig);
 
-    recMode = 'muxer'; recExt = 'mp4';
-    startRecordingUI('MP4');
-    showToast('Recording MP4 (H.264) — will auto-save at end of replay.');
+    recMode = 'muxer';
+    renderMP4(encoder, muxer, target, layout);
     return true;
   }
 
-  async function startRecording() {
-    const ew = Math.max(2, canvasW & ~1);
-    const eh = Math.max(2, canvasH & ~1);
-    exportCanvas.width = ew; exportCanvas.height = eh;
+  // Draw every frame of the replay one by one. A slow device takes longer, but no frame is skipped.
+  async function renderMP4(encoder, muxer, target, layout) {
+    const fps = 30;
+    const frameMs = 1000 / fps;
+    const total = Math.max(1, Math.round(state.durationSec * fps));
 
+    updatePlayUI(false);
+    state.exporting = true;
+    state.exportStop = false;
+    state.exportClock = 0;
+    state.progress = 0;
+    state.currentT = state.minT;
+    state.seenPlaces.clear();
+    state.ripples = [];
+    const view = { center: map.getCenter(), zoom: map.getZoom() };
+    document.body.classList.add('exporting');
+    $('exportScreen').hidden = false;
+    $('exportBar').style.width = '0%';
+    $('recIndicator').hidden = false;
+    $('recordBtn').classList.add('recording');
+    $('recTimer').textContent = 'Preparing map\u2026';
+
+    let frames = 0;
     try {
-      if (await tryStartMuxerMP4(ew, eh)) return;
+      await setExportLayout(layout);
+      // The map stays still for the whole video, framing the selected range
+      fitActiveBounds(false);
+      await waitForMap();
+      for (let i = 0; i <= total && !state.exportStop; i++) {
+        state.exportClock = i * frameMs;
+        state.progress = i / total;
+        state.currentT = i === total ? state.maxT : progressToTime(state.progress);
+        updateHUD(state.currentT);
+
+        const gl = glMap();
+        const loading = gl ? !gl.areTilesLoaded() : currentTileLayer?.isLoading?.();
+        if (loading) await waitForMap(1500);
+        if (gl && gl.redraw) gl.redraw();
+        renderFrame();
+        compositeExportFrame();
+
+        if (mp4Error) throw mp4Error;
+        const frame = new VideoFrame(exportCanvas, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
+        encoder.encode(frame, { keyFrame: i % 60 === 0 });
+        frame.close();
+        frames++;
+        $('recTimer').textContent = `Exporting ${Math.round((i / total) * 100)}%`;
+        $('exportBar').style.width = `${(i / total) * 100}%`;
+        $('exportStatus').textContent = `${Math.round((i / total) * 100)}% \u00b7 ${layout.width * layout.scale} \u00d7 ${layout.height * layout.scale}`;
+        do { await nextTask(); } while (encoder.encodeQueueSize > 8 && !mp4Error);
+      }
+
+      await encoder.flush();
+      if (mp4Error) throw mp4Error;
+      muxer.finalize();
+      const blob = new Blob([target.buffer], { type: 'video/mp4' });
+      const filename = `timeline-${state.rangeKey}.mp4`;
+      downloadBlob(blob, filename);
+      showToast(`Saved ${filename}! (${(blob.size / 1024 / 1024).toFixed(1)} MB)`);
+    } catch (err) {
+      console.error('MP4 export failed after', frames, 'frames:', err);
+      showToast('Failed to export MP4.');
+    }
+
+    if (encoder.state !== 'closed') encoder.close();
+    await setExportLayout(null);
+    map.setView(view.center, view.zoom, { animate: false });
+    state.exporting = false;
+    document.body.classList.remove('exporting');
+    $('exportScreen').hidden = true;
+    finishRecordingUI();
+    drawSparkline();
+    renderFrame();
+  }
+
+  async function startRecording() {
+    if (state.exporting || recMode) return;
+    try {
+      if (await tryStartMuxerMP4()) return;
     } catch (err) {
       console.warn('WebCodecs MP4 unavailable:', err);
-      mp4Encoder = null; mp4Muxer = null; mp4Target = null;
+      recMode = null;
     }
+
+    // Live recording fallback: same size as the window
+    exportCanvas.width = Math.max(2, canvasW & ~1);
+    exportCanvas.height = Math.max(2, canvasH & ~1);
 
     if (typeof MediaRecorder === 'undefined') {
       showToast('Video recording is not supported in this browser.');
@@ -1313,23 +1564,9 @@
     }
   }
 
-  async function stopRecording() {
-    if (recMode === 'muxer' && mp4Encoder && !mp4Stopping) {
-      mp4Stopping = true;
-      try {
-        await mp4Encoder.flush();
-        mp4Encoder.close();
-        mp4Muxer.finalize();
-        const blob = new Blob([mp4Target.buffer], { type: 'video/mp4' });
-        const filename = `timeline-${state.rangeKey}.mp4`;
-        downloadBlob(blob, filename);
-        showToast(`Saved ${filename}! (${(blob.size / 1024 / 1024).toFixed(1)} MB)`);
-      } catch (err) {
-        console.error(err);
-        showToast('Failed to finalize MP4 export.');
-      }
-      mp4Encoder = null; mp4Muxer = null; mp4Target = null;
-      finishRecordingUI();
+  function stopRecording() {
+    if (state.exporting) {
+      state.exportStop = true; // the export loop saves what it has
     } else if (recMode === 'mediarecorder' && recorder && recorder.state === 'recording') {
       recorder.stop();
     }
@@ -1411,7 +1648,14 @@
   });
 
   // --- Map & Control Events ---
-  map.on('move zoom moveend zoomend resize', () => { resizeCanvas(); renderFrame(); });
+  let redrawQueued = false;
+  function queueRedraw() {
+    if (redrawQueued) return;
+    redrawQueued = true;
+    requestAnimationFrame(() => { redrawQueued = false; renderFrame(); });
+  }
+  map.on('move zoom moveend zoomend', () => { if (!state.exporting) queueRedraw(); });
+  map.on('resize', () => { resizeCanvas(); queueRedraw(); });
   window.addEventListener('resize', () => { resizeCanvas(); drawSparkline(); renderFrame(); });
 
   map.on('mousemove', e => {
@@ -1428,7 +1672,7 @@
     if (hit) {
       const name = hit.type === 1 ? 'Home' : hit.type === 2 ? 'Work' : (hit.city || 'Visited Place');
       const hrs = Math.round(hit.mins / 60);
-      tip.innerHTML = `<strong>${name}</strong><span>${hit.count} visits · ${hrs > 0 ? formatInt(hrs) + ' hrs' : hit.mins + ' min'}</span>`;
+      tip.innerHTML = `<strong>${escapeHtml(name)}</strong><span>${hit.count} visits · ${hrs > 0 ? formatInt(hrs) + ' hrs' : hit.mins + ' min'}</span>`;
       tip.style.left = `${pt.x + 14}px`;
       tip.style.top = `${pt.y - 12}px`;
       tip.hidden = false;
@@ -1497,14 +1741,6 @@
     });
   });
 
-  document.querySelectorAll('[data-camera]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      state.camera = btn.dataset.camera;
-      document.querySelectorAll('[data-camera]').forEach(b => b.classList.toggle('active', b === btn));
-      if (state.camera === 'overview') fitActiveBounds(true);
-    });
-  });
-
   document.querySelectorAll('[data-palette]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.palette = btn.dataset.palette;
@@ -1527,7 +1763,7 @@
       else localStorage.removeItem(STORAGE_KEY_CARTO);
     } catch { /* ignore */ }
     applyBasemap(state.basemap, k);
-    showToast(k ? 'Applied Carto API key.' : 'Switched back to free OpenStreetMap tiles.');
+    showToast(k ? 'Applied Carto API key.' : 'Switched back to the free English map.');
   });
 
   const drawer = $('insightsDrawer');
@@ -1540,13 +1776,13 @@
   $('drawerCloseBtn').addEventListener('click', () => toggleDrawer(false));
 
   $('recordBtn').addEventListener('click', () => {
-    if (isRecordingActive()) stopRecording();
+    if (state.exporting || isRecordingActive()) stopRecording();
     else startRecording();
   });
   $('recStopBtn').addEventListener('click', stopRecording);
 
   window.addEventListener('keydown', e => {
-    if (state.onWelcome || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (state.exporting || state.onWelcome || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.code === 'Space') { e.preventDefault(); $('playBtn').click(); }
     else if (e.key === 'r' || e.key === 'R') $('restartBtn').click();
     else if (e.key === 'e' || e.key === 'E') $('fullPathBtn').click();

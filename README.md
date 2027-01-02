@@ -9,7 +9,7 @@ Turn your **Google Maps `Timeline.json`** export into a glowing, interactive ani
 - **Smart Pace Animation:** Smoothly lingers on long road trips and flights while speeding through idle nights, with glowing trails, arrival ripples, and density heatmaps.
 - **Interactive Insights Drawer:** Monthly distance chart, transport mode breakdown, major road trips, and top visited places.
 - **Real H.264 `.mp4` Video Export:** Uses WebCodecs + `mp4-muxer` (with progressive `fastStart`) or native `MediaRecorder` MP4 so videos play cleanly on Windows, macOS, WhatsApp, Instagram, and mobile phones.
-- **Free Map Tiles Out of the Box:** Uses OpenStreetMap tiles (dark-styled automatically) with zero API key needed, and supports pasting a free [Carto Basemap API Key](https://carto.com/basemaps/apikey/) in **Map & Style** for crisp Dark Matter / Voyager / Positron tiles.
+- **Free English Map Out of the Box:** Uses [OpenFreeMap](https://openfreemap.org) vector tiles with English labels and no API key (OpenStreetMap tiles as fallback). A [Carto Basemap API Key](https://carto.com/basemaps/apikey/) can optionally be pasted in **Map & Style** for Carto tiles.
 
 ## How Users Export `Timeline.json`
 - **Android:** Google Maps → Profile picture → **Your Timeline** → `⋮` → **Location & privacy settings** → **Export Timeline data** → save `Timeline.json`.

@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css" crossorigin="" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body class="mode-welcome">
@@ -159,6 +160,13 @@
   </div>
 
   <!-- Recording Indicator -->
+  <div class="export-screen" id="exportScreen" hidden>
+    <div class="export-title">Creating your video</div>
+    <div class="export-track"><div id="exportBar"></div></div>
+    <div id="exportStatus">Preparing map&hellip;</div>
+    <div class="export-hint">Keep this tab open. The stop button saves what is done so far.</div>
+  </div>
+
   <div class="rec-indicator" id="recIndicator" hidden>
     <span class="rec-dot"></span>
     <span id="recTimer">REC MP4 00:00</span>
@@ -211,15 +219,6 @@
     </div>
 
     <div class="pop-group">
-      <label class="pop-label">Camera</label>
-      <div class="chip-row">
-        <button class="chip active" data-camera="overview" type="button">Overview</button>
-        <button class="chip" data-camera="follow" type="button">Auto-Follow</button>
-        <button class="chip" data-camera="close" type="button">Focus</button>
-      </div>
-    </div>
-
-    <div class="pop-group">
       <label class="pop-label">Color Theme</label>
       <div class="chip-row">
         <button class="chip active" data-palette="mode" type="button">By Mode</button>
@@ -245,7 +244,7 @@
         <input id="cartoKeyInput" type="text" placeholder="Paste free key (optional)…" spellcheck="false" />
         <button class="chip" id="applyKeyBtn" type="button">Apply</button>
       </div>
-      <div class="pop-note" id="tileStatus">Using free OpenStreetMap tiles (dark-styled). Paste a free <a href="https://carto.com/basemaps/apikey/" target="_blank" rel="noopener">Carto key</a> for crisp Carto basemaps.</div>
+      <div class="pop-note" id="tileStatus">Free map with English labels. A <a href="https://carto.com/basemaps/apikey/" target="_blank" rel="noopener">Carto key</a> is optional.</div>
     </div>
   </section>
 
@@ -339,6 +338,8 @@
   <div class="toast" id="toast" hidden></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js" crossorigin=""></script>
+  <script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js" crossorigin=""></script>
   <script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.2/build/mp4-muxer.js"></script>
   <!-- Optional local-only files (ignored by git): silently skipped on public hosts -->
   <script src="config.local.js" onerror="window.APP_CONFIG=window.APP_CONFIG||{}"></script>
