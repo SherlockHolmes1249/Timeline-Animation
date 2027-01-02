@@ -507,6 +507,12 @@
 
   // Space covered by the panels, so routes are framed in the part you can actually see
   function viewPadding() {
+    // In a video only the stats box (top left) and the credit line cover the map
+    if (exportLayout) {
+      return exportLayout.height > exportLayout.width
+        ? { left: 40, top: 180, right: 40, bottom: 60 }
+        : { left: 320, top: 50, right: 50, bottom: 60 };
+    }
     const w = window.innerWidth, h = window.innerHeight;
     if (w <= 700 || h <= 500) {
       const hud = $('hudPanel').getBoundingClientRect();
@@ -898,11 +904,12 @@
 
   // --- Canvas Scene ---
   let canvasW = 0, canvasH = 0, canvasDpr = 1;
+  let exportLayout = null; // fixed video size while exporting, independent of the window
   function resizeCanvas() {
     const rect = map.getContainer().getBoundingClientRect();
-    canvasDpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvasW = Math.round(rect.width);
-    canvasH = Math.round(rect.height);
+    canvasDpr = exportLayout ? exportLayout.scale : Math.min(window.devicePixelRatio || 1, 2);
+    canvasW = exportLayout ? exportLayout.width : Math.round(rect.width);
+    canvasH = exportLayout ? exportLayout.height : Math.round(rect.height);
     canvas.width = Math.round(canvasW * canvasDpr);
     canvas.height = Math.round(canvasH * canvasDpr);
     ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
@@ -1371,7 +1378,9 @@
   }
 
   function compositeExportFrame() {
-    const w = exportCanvas.width, h = exportCanvas.height;
+    const scale = exportLayout ? exportLayout.scale : 1;
+    const w = exportCanvas.width / scale, h = exportCanvas.height / scale;
+    exportCtx.setTransform(scale, 0, 0, scale, 0, 0);
     exportCtx.fillStyle = state.basemap === 'light' ? '#eef2f6' : '#070b12';
     exportCtx.fillRect(0, 0, w, h);
 
@@ -1448,18 +1457,50 @@
     });
   }
 
-  async function tryStartMuxerMP4(ew, eh) {
+  const nextFrames = () => new Promise(resolve => {
+    setTimeout(resolve, 300); // hidden tabs pause animation frames
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
+
+  // Lay the map out at the video's own size, so exports look the same on any screen
+  async function setExportLayout(layout) {
+    exportLayout = layout;
+    const el = map.getContainer();
+    Object.assign(el.style, layout
+      ? { right: 'auto', bottom: 'auto', width: `${layout.width}px`, height: `${layout.height}px` }
+      : { right: '', bottom: '', width: '', height: '' });
+    map.invalidateSize({ animate: false, pan: false });
+    resizeCanvas();
+    await nextFrames();
+    const gl = glMap();
+    if (gl && gl.setPixelRatio) {
+      gl.setPixelRatio(layout ? layout.scale : window.devicePixelRatio || 1);
+      gl.resize();
+      map.fire('move');
+    }
+    await nextFrames();
+  }
+
+  async function tryStartMuxerMP4() {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' || typeof Mp4Muxer === 'undefined') return false;
-    const candidates = ['avc1.4d002a', 'avc1.640028', 'avc1.640033', 'avc1.420028', 'avc1.42001f'];
-    let chosenConfig = null;
-    for (const codec of candidates) {
-      const cfg = { codec, width: ew, height: eh, bitrate: 6_000_000, framerate: 30 };
-      try {
-        const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res && res.supported) { chosenConfig = res.config || cfg; break; }
-      } catch { /* next */ }
+    // 1080p first; 720p for devices whose encoder can't manage it
+    const portrait = window.innerHeight > window.innerWidth;
+    const candidates = ['avc1.640028', 'avc1.4d0028', 'avc1.420028', 'avc1.42001f'];
+    let chosenConfig = null, layout = null;
+    for (const scale of [1.5, 1]) {
+      const width = portrait ? 720 : 1280, height = portrait ? 1280 : 720;
+      for (const codec of candidates) {
+        const cfg = { codec, width: width * scale, height: height * scale, bitrate: scale > 1 ? 12_000_000 : 6_000_000, framerate: 30 };
+        try {
+          const res = await VideoEncoder.isConfigSupported(cfg);
+          if (res && res.supported) { chosenConfig = res.config || cfg; layout = { width, height, scale }; break; }
+        } catch { /* next */ }
+      }
+      if (chosenConfig) break;
     }
     if (!chosenConfig) return false;
+    const ew = layout.width * layout.scale, eh = layout.height * layout.scale;
+    exportCanvas.width = ew; exportCanvas.height = eh;
 
     const target = new Mp4Muxer.ArrayBufferTarget();
     const muxer = new Mp4Muxer.Muxer({
@@ -1476,12 +1517,12 @@
     encoder.configure(chosenConfig);
 
     recMode = 'muxer';
-    renderMP4(encoder, muxer, target);
+    renderMP4(encoder, muxer, target, layout);
     return true;
   }
 
   // Draw every frame of the replay one by one. A slow device takes longer, but no frame is skipped.
-  async function renderMP4(encoder, muxer, target) {
+  async function renderMP4(encoder, muxer, target, layout) {
     const fps = 30;
     const frameMs = 1000 / fps;
     const total = Math.max(1, Math.round(state.durationSec * fps));
@@ -1496,14 +1537,19 @@
     state.currentT = state.minT;
     state.seenPlaces.clear();
     state.ripples = [];
-    if (state.camera === 'overview') fitActiveBounds(false);
+    const view = { center: map.getCenter(), zoom: map.getZoom() };
     document.body.classList.add('exporting');
+    $('exportScreen').hidden = false;
+    $('exportBar').style.width = '0%';
     $('recIndicator').hidden = false;
     $('recordBtn').classList.add('recording');
     $('recTimer').textContent = 'Preparing map\u2026';
 
     let frames = 0;
     try {
+      await setExportLayout(layout);
+      // Every video starts from the whole range; Auto-Follow and Focus then move in from there
+      fitActiveBounds(false);
       await waitForMap();
       for (let i = 0; i <= total && !state.exportStop; i++) {
         state.exportClock = i * frameMs;
@@ -1526,6 +1572,8 @@
         frame.close();
         frames++;
         $('recTimer').textContent = `Exporting ${Math.round((i / total) * 100)}%`;
+        $('exportBar').style.width = `${(i / total) * 100}%`;
+        $('exportStatus').textContent = `${Math.round((i / total) * 100)}% \u00b7 ${layout.width * layout.scale} \u00d7 ${layout.height * layout.scale}`;
         do { await nextTask(); } while (encoder.encodeQueueSize > 8 && !mp4Error);
       }
 
@@ -1543,8 +1591,11 @@
 
     if (encoder.state !== 'closed') encoder.close();
     stopCamera();
+    await setExportLayout(null);
+    map.setView(view.center, view.zoom, { animate: false });
     state.exporting = false;
     document.body.classList.remove('exporting');
+    $('exportScreen').hidden = true;
     finishRecordingUI();
     drawSparkline();
     renderFrame();
@@ -1552,16 +1603,16 @@
 
   async function startRecording() {
     if (state.exporting || recMode) return;
-    const ew = Math.max(2, canvasW & ~1);
-    const eh = Math.max(2, canvasH & ~1);
-    exportCanvas.width = ew; exportCanvas.height = eh;
-
     try {
-      if (await tryStartMuxerMP4(ew, eh)) return;
+      if (await tryStartMuxerMP4()) return;
     } catch (err) {
       console.warn('WebCodecs MP4 unavailable:', err);
       recMode = null;
     }
+
+    // Live recording fallback: same size as the window
+    exportCanvas.width = Math.max(2, canvasW & ~1);
+    exportCanvas.height = Math.max(2, canvasH & ~1);
 
     if (typeof MediaRecorder === 'undefined') {
       showToast('Video recording is not supported in this browser.');
